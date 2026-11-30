@@ -1,46 +1,28 @@
 # dtek-schedule-service
 
-A lightweight background service that periodically fetches schedules from DTEK
-and writes them to a shared SQLite database. Both bots can then read from this
-database instead of making their own HTTP requests.
-
-## Environment variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `SCHEDULE_DB_URL` | `sqlite:schedules.db?mode=rwc` | Path to the shared DB |
-| `CACHE_DURATION_MINUTES` | `30` | Fetch interval in minutes |
+The worker: the single process that polls the DTEK website and keeps the shared
+store up to date for bots running with `DTEK_SOURCE=db`.
 
 ## What it does
 
-```
-loop:
-  1. Connect to SCHEDULE_DB_URL
-  2. Create `schedules` table if not exists
-  3. Call DTEKParser::get_all_schedules()  ← one HTTP request
-  4. INSERT OR REPLACE each group into the DB
-  5. Log "Written N groups"
-  6. Sleep for CACHE_DURATION_MINUTES
-```
+- Full page load every `SCHEDULE_REFRESH_MINUTES` (default 30): schedules of all
+  groups, group names, street catalog, fresh session/CSRF token.
+- `checkDisconUpdate` every `UPDATE_CHECK_MINUTES` (default 5): a tiny AJAX call that
+  returns new data only when DTEK changed the schedule.
+- Serves address lookups queued by bots (`street_requests`, polled every 2 s).
+- Refreshes streets with address subscriptions every `ADDRESS_REFRESH_MINUTES`
+  (default 10), a couple per tick so interactive lookups are not delayed.
 
 ## Running
 
 ```bash
-SCHEDULE_DB_URL=sqlite:/data/schedules.db \
-CACHE_DURATION_MINUTES=30 \
-./dtek-schedule-service
+SCHEDULE_DB_URL=sqlite:/data/schedules.db ./dtek-schedule-service
 ```
-
-## When to use it
-
-Use `dtek-schedule-service` when you run both bots simultaneously.
-Instead of two independent DTEK fetches every 30 minutes, you get one.
-
-If you only run one bot, the service adds no benefit — leave `SCHEDULE_DB_URL` unset.
 
 ## Failure handling
 
-If a fetch fails (network error, DTEK returns a blocked page, etc.):
-- The error is logged.
-- The existing rows in the DB remain unchanged (bots continue serving stale-but-valid data).
-- The service sleeps normally and retries on the next interval.
+- A failed full refresh is logged, stored in `store_meta.last_error` (shown in
+  `/status`) and retried after 5 minutes; the store keeps the last good data.
+- Failed street lookups are recorded in `street_errors`, so a waiting bot gets the
+  error immediately instead of timing out; the street is retried later.
+- If another producer already holds the lease for the same store, the service waits.

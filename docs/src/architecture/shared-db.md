@@ -1,50 +1,62 @@
-# Shared Schedule DB
+# Data sources & shared store
 
-## Schema
+## Choosing the mode
 
-The shared database contains a single table:
+| `DTEK_SOURCE` | `SCHEDULE_DB_URL` | Behaviour |
+|---------------|-------------------|-----------|
+| unset / `direct` | unset | Bot polls DTEK itself, store tables live in its own `DATABASE_URL` file |
+| `direct` | set | Bot polls DTEK and writes into the shared file — other bots can read it |
+| `db` (or unset) | set | Bot only reads the shared file; address lookups are queued for the producer |
+
+`SCHEDULE_DB_URL` alone (no `DTEK_SOURCE`) means `db` — the behaviour of v0.2.
+
+A producer **lease** in the store guarantees that only one process polls DTEK per
+store, even if two producers are configured by mistake: the second one waits.
+
+## Examples
+
+### One Telegram bot on the host (standalone)
+
+```dotenv
+TELOXIDE_TOKEN=...
+DATABASE_URL=sqlite:dtek_bot.db?mode=rwc
+```
+
+### Worker + both bots
+
+```bash
+SCHEDULE_DB_URL=sqlite:/data/schedules.db ./dtek-schedule-service
+
+DTEK_SOURCE=db SCHEDULE_DB_URL=sqlite:/data/schedules.db \
+TELOXIDE_TOKEN=... DATABASE_URL=sqlite:/data/tg.db ./dtek-telegram-bot
+
+DTEK_SOURCE=db SCHEDULE_DB_URL=sqlite:/data/schedules.db \
+DISCORD_TOKEN=... DATABASE_URL=sqlite:/data/ds.db ./dtek-discord-bot
+```
+
+### Telegram bot is the source of truth for the Discord bot
+
+```bash
+# TG bot polls DTEK and stores data in its own DB
+TELOXIDE_TOKEN=... DATABASE_URL=sqlite:/data/tg.db ./dtek-telegram-bot
+
+# DS bot reads the TG bot's DB
+DTEK_SOURCE=db SCHEDULE_DB_URL=sqlite:/data/tg.db \
+DISCORD_TOKEN=... DATABASE_URL=sqlite:/data/ds.db ./dtek-discord-bot
+```
+
+## Store schema
 
 ```sql
-CREATE TABLE IF NOT EXISTS schedules (
-    group_name  TEXT PRIMARY KEY,        -- e.g. "GPV1.1"
-    data        TEXT NOT NULL,           -- serde_json::to_string(&ScheduleData)
-    updated_at  INTEGER NOT NULL         -- Unix timestamp (seconds, UTC)
-);
+schedules       (group_name PK, data JSON ScheduleData, updated_at)
+store_meta      (key PK, value, updated_at)   -- fact_update, schedules_version,
+                                              -- group_names, streets, cek_text,
+                                              -- producer_lease, last_error, ...
+street_houses   (city, street, data JSON StreetHouses, fetched_at)
+street_errors   (city, street, error, at)
+street_requests (city, street, requested_at)  -- on-demand lookups from bots
+street_watch    (consumer, city, street, updated_at) -- streets with address subscriptions
 ```
 
-`data` is the full `ScheduleData` struct serialised to JSON. Both bots
-deserialise it back to `ScheduleData` via `serde_json::from_str`.
-
-## Compatibility guarantee
-
-| Scenario | TG bot | DS bot |
-|----------|--------|--------|
-| `SCHEDULE_DB_URL` not set | unchanged behaviour | unchanged behaviour |
-| `SCHEDULE_DB_URL` set, service not running | error logged, stale cache served | same |
-| `SCHEDULE_DB_URL` set, service running | reads shared DB on miss | reads shared DB on miss |
-
-## Running the stack
-
-```bash
-# 1. Start the service (writes to shared DB)
-SCHEDULE_DB_URL=sqlite:/data/schedules.db \
-CACHE_DURATION_MINUTES=30 \
-./dtek-schedule-service
-
-# 2. Start the bots (read from shared DB)
-SCHEDULE_DB_URL=sqlite:/data/schedules.db \
-TELOXIDE_TOKEN=... \
-DATABASE_URL=sqlite:/data/tg.db \
-./dtek-telegram-bot
-
-SCHEDULE_DB_URL=sqlite:/data/schedules.db \
-DISCORD_TOKEN=... \
-DATABASE_URL=sqlite:/data/ds.db \
-./dtek-discord-bot
-```
-
-## Inspecting the database
-
-```bash
-sqlite3 /data/schedules.db "SELECT group_name, datetime(updated_at, 'unixepoch') FROM schedules"
-```
+All processes open the file in WAL mode with a busy timeout, so readers never block
+the producer.

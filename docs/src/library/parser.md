@@ -100,16 +100,29 @@ pub fn get_outage_info(
 Combines address lookup + schedule fetch in one call.
 The returned `ScheduleData` has the `address` field set.
 
+### `get_street_houses`
+
+```rust
+pub fn get_street_houses(&mut self, city: &str, street: &str) -> anyhow::Result<StreetHouses>
+```
+
+All houses of a street with their groups and emergency outage info (AJAX `getHomeNum`).
+
 ## HTTP fetch strategy
 
-1. Try `curl-impersonate` (Chrome 116 → 120 → generic → standard curl).
-2. For each attempt: warmup HEAD request → main GET request → validate response size ≥ 10 KB and contains `DisconSchedule`.
-3. Up to 15 retries with exponential backoff + random jitter.
-4. If all curl attempts fail **and** the `browser` feature is enabled: fall back to headless Chrome (up to 3 retries).
+All requests go through the `curl` binary ([`DtekSession`]) sharing one cookie jar:
+Incapsula lets plain curl through but blocks clients that claim to be a browser
+without a matching TLS fingerprint.
+
+1. curl-impersonate if installed, otherwise standard curl.
+2. Warmup HEAD request for cookies (only when the jar is empty) → GET → the page must
+   be ≥ 10 KB and contain `DisconSchedule.fact`. Up to 8 attempts with back-off.
+3. AJAX calls send the page's CSRF token; a non-JSON answer re-establishes the session once.
+4. With the `browser` feature, headless Chrome is the last resort for the page load.
 
 ## Usage in async code
 
-`DTEKParser` uses the blocking `reqwest` client. In async contexts, wrap calls in `spawn_blocking`:
+Everything is blocking; wrap calls in `spawn_blocking`:
 
 ```rust
 let schedules = tokio::task::spawn_blocking(|| {
@@ -118,3 +131,6 @@ let schedules = tokio::task::spawn_blocking(|| {
 })
 .await??;
 ```
+
+Bots should not use `DTEKParser` directly — use `client::DataClient`, which goes
+through the store and the producer.

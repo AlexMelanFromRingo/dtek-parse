@@ -12,7 +12,7 @@
 # Architecture
 
 - [Overview](architecture/overview.md)
-- [Shared Schedule DB](architecture/shared-db.md)
+- [Data sources & shared store](architecture/shared-db.md)
 
 # Binaries
 

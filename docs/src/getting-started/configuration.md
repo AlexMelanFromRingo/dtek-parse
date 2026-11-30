@@ -1,55 +1,45 @@
 # Configuration
 
-All configuration is done via environment variables. A `.env` file in the working directory is loaded automatically via `dotenvy`.
+All configuration is done via environment variables. A `.env` file in the working
+directory (or a parent directory) is loaded automatically.
 
-## Common variables
+## Data source (both bots)
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `CACHE_DURATION_MINUTES` | `30` | How long cached schedules stay valid |
-| `SCHEDULE_DB_URL` | *(not set)* | Path to the shared SQLite written by `dtek-schedule-service`. When set, bots read from this DB instead of calling DTEK directly. |
+| `DTEK_SOURCE` | `direct` (`db` if only `SCHEDULE_DB_URL` is set) | `direct`: poll DTEK in-process; `db`: read the shared store |
+| `SCHEDULE_DB_URL` | *(not set)* | Shared store. In `direct` mode the bot writes here, otherwise into `DATABASE_URL` |
+
+## Producer timings (`direct` bots and `dtek-schedule-service`)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SCHEDULE_REFRESH_MINUTES` | `CACHE_DURATION_MINUTES` or `30` | Full page reload (schedules, street catalog, session) |
+| `UPDATE_CHECK_MINUTES` | `5` | Cheap `checkDisconUpdate` poll between full reloads |
+| `ADDRESS_REFRESH_MINUTES` | `10` | Refresh of streets with address subscriptions |
 
 ## Telegram bot
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `TELOXIDE_TOKEN` | **required** | Telegram bot token from [@BotFather](https://t.me/BotFather) |
-| `DATABASE_URL` | `sqlite:dtek_bot.db?mode=rwc` | Local SQLite for subscriptions |
-| `CACHE_DURATION_MINUTES` | `30` | Cache TTL |
-| `SCHEDULE_DB_URL` | *(not set)* | Shared schedule DB (optional) |
+| `TELOXIDE_TOKEN` | **required** | Bot token from [@BotFather](https://t.me/BotFather) |
+| `DATABASE_URL` | `sqlite:dtek_bot.db?mode=rwc` | Subscriptions, snapshots (and the store in standalone mode) |
+| `STALE_GROUP_GRACE_MINUTES` | `30` | How long a subscribed group must be missing before its subscribers get the one-time notice |
 
 ## Discord bot
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DISCORD_TOKEN` | **required** | Discord bot token from the [Developer Portal](https://discord.com/developers/applications) |
-| `DATABASE_URL` | `sqlite:discord_bot.db?mode=rwc` | Local SQLite for user favourite groups |
-| `CACHE_DURATION_MINUTES` | `30` | Cache TTL |
-| `SCHEDULE_DB_URL` | *(not set)* | Shared schedule DB (optional) |
+| `DISCORD_TOKEN` | **required** | Bot token from the [Developer Portal](https://discord.com/developers/applications) |
+| `DATABASE_URL` | `sqlite:discord_bot.db?mode=rwc` | Subscriptions and snapshots |
+| `STALE_GROUP_GRACE_MINUTES` | `30` | As above |
 
 ## Schedule service
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SCHEDULE_DB_URL` | `sqlite:schedules.db?mode=rwc` | Path where the service writes schedule data |
-| `CACHE_DURATION_MINUTES` | `30` | Fetch interval |
+| `SCHEDULE_DB_URL` | `sqlite:schedules.db?mode=rwc` | Store written by the service |
 
-## Example `.env` (shared DB setup)
+## Logging
 
-```dotenv
-# Shared schedule DB (written by dtek-schedule-service)
-SCHEDULE_DB_URL=sqlite:/data/schedules.db
-
-# Telegram bot
-TELOXIDE_TOKEN=123456:ABC-DEF...
-DATABASE_URL=sqlite:/data/tg_bot.db
-
-# Discord bot
-DISCORD_TOKEN=MTI3...
-DATABASE_URL=sqlite:/data/ds_bot.db
-
-CACHE_DURATION_MINUTES=30
-```
-
-> **Note:** each bot reads `DATABASE_URL` for its *own* local DB (subscriptions, user groups).
-> `SCHEDULE_DB_URL` is the *shared* DB and is the same value for all processes.
+`RUST_LOG` (e.g. `info,dtek_parse=debug`) overrides the default log filter.

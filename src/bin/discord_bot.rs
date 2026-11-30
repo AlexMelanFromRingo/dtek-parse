@@ -1,662 +1,947 @@
-//! DTEK Discord Bot with FIXED caching
+//! DTEK Discord Bot
 //!
-//! Key fix: Added `refresh_in_progress` flag to prevent multiple simultaneous refreshes.
-//! When refresh is in progress, stale cache is returned instead of waiting.
+//! Same data and subscription model as the Telegram bot:
+//! - `/dtek` group picker, `/dtek_група` with autocomplete
+//! - `/dtek_адреса` with autocomplete for city / street / house: group of the house and
+//!   the emergency-outage info from the DTEK site
+//! - subscriptions to groups and addresses (DM notifications), `/dtek_підписки` editor
+//!
+//! Environment variables:
+//! - DISCORD_TOKEN (required)
+//! - DATABASE_URL: bot database (default: sqlite:discord_bot.db?mode=rwc)
+//! - DTEK_SOURCE (`direct` | `db`), SCHEDULE_DB_URL: shared store (see the library docs)
 
-use chrono::{DateTime, Duration, Utc};
-use dtek_parse::{DTEKParser, ScheduleData};
+use dtek_parse::address::{AddressKey, StreetCatalog, StreetHouses};
+use dtek_parse::client::{DataClient, DataConfig};
+use dtek_parse::groups;
+use dtek_parse::model::kyiv_today;
+use dtek_parse::notify::{Notifier, OutKind};
+use dtek_parse::render::{self, DiscordMd, Markup};
+use dtek_parse::store::connect_sqlite;
+use dtek_parse::subs::{AddAddress, SubscriptionDb};
 use poise::serenity_prelude as serenity;
-use serde_json;
-use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
-use sqlx::Row;
-use std::collections::HashMap;
-use std::env;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::RwLock;
-use tracing::{error, info};
-
-// ═══════════════════════════════════════════════════════════════════════════
-// FIXED CACHE SYSTEM
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[derive(Clone, Debug)]
-struct CachedSchedule {
-    data: ScheduleData,
-    cached_at: DateTime<Utc>,
-}
-
-impl CachedSchedule {
-    fn new(data: ScheduleData) -> Self {
-        Self {
-            data,
-            cached_at: Utc::now(),
-        }
-    }
-
-    fn is_expired(&self, cache_duration_minutes: i64) -> bool {
-        Utc::now() > self.cached_at + Duration::minutes(cache_duration_minutes)
-    }
-
-    fn age_minutes(&self) -> i64 {
-        (Utc::now() - self.cached_at).num_minutes()
-    }
-}
-
-/// Thread-safe cache with refresh protection
-struct ScheduleCache {
-    data: RwLock<HashMap<String, CachedSchedule>>,
-    /// Prevents multiple simultaneous refresh operations
-    refresh_in_progress: AtomicBool,
-    cache_duration_minutes: i64,
-    /// Optional shared schedule DB (set via SCHEDULE_DB_URL)
-    schedule_db: Option<SqlitePool>,
-}
-
-/// Read all schedules from the shared schedule DB written by dtek-schedule-service
-async fn fetch_from_schedule_db(
-    pool: &SqlitePool,
-) -> anyhow::Result<HashMap<String, ScheduleData>> {
-    let rows = sqlx::query("SELECT group_name, data FROM schedules")
-        .fetch_all(pool)
-        .await?;
-
-    let mut map = HashMap::new();
-    for row in rows {
-        let group_name: String = row.get("group_name");
-        let data: String = row.get("data");
-        let sd: ScheduleData = serde_json::from_str(&data)?;
-        map.insert(group_name, sd);
-    }
-    Ok(map)
-}
-
-impl ScheduleCache {
-    fn new(cache_duration_minutes: i64, schedule_db: Option<SqlitePool>) -> Self {
-        Self {
-            data: RwLock::new(HashMap::new()),
-            refresh_in_progress: AtomicBool::new(false),
-            cache_duration_minutes,
-            schedule_db,
-        }
-    }
-
-    /// Fetch all schedules from external DB (if configured) or DTEK
-    async fn fetch_all(&self) -> Result<HashMap<String, ScheduleData>, Error> {
-        if let Some(ref pool) = self.schedule_db {
-            fetch_from_schedule_db(pool).await.map_err(Into::into)
-        } else {
-            let result = tokio::task::spawn_blocking(|| {
-                let mut parser = DTEKParser::new()?;
-                parser.get_all_schedules()
-            })
-            .await;
-
-            match result {
-                Ok(Ok(schedules)) => Ok(schedules),
-                Ok(Err(e)) => Err(e.into()),
-                Err(e) => Err(format!("Task panicked: {}", e).into()),
-            }
-        }
-    }
-
-    /// Check if cache needs refresh
-    async fn needs_refresh(&self) -> bool {
-        let cache = self.data.read().await;
-
-        if cache.is_empty() {
-            return true;
-        }
-
-        // Check if any entry is expired
-        for entry in cache.values() {
-            if entry.is_expired(self.cache_duration_minutes) {
-                return true;
-            }
-        }
-
-        false
-    }
-
-    /// Try to start a refresh operation.
-    /// Returns true if this call should perform the refresh.
-    /// Returns false if refresh is already in progress (someone else is doing it).
-    fn try_start_refresh(&self) -> bool {
-        // compare_exchange: if current value is false, set to true and return Ok
-        // This is atomic, so only one thread wins
-        self.refresh_in_progress
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-    }
-
-    /// Mark refresh as complete
-    fn finish_refresh(&self) {
-        self.refresh_in_progress.store(false, Ordering::SeqCst);
-    }
-
-    /// Check if refresh is currently in progress
-    fn is_refreshing(&self) -> bool {
-        self.refresh_in_progress.load(Ordering::SeqCst)
-    }
-
-    /// Get schedule from cache (may be stale if refresh in progress)
-    async fn get(&self, group: &str) -> Option<ScheduleData> {
-        let cache = self.data.read().await;
-        cache.get(group).map(|c| c.data.clone())
-    }
-
-    /// Get all groups from cache
-    async fn get_groups(&self) -> Vec<String> {
-        let cache = self.data.read().await;
-        let mut groups: Vec<_> = cache.keys().cloned().collect();
-        groups.sort();
-        groups
-    }
-
-    /// Update cache with new data
-    async fn update(&self, schedules: HashMap<String, ScheduleData>) {
-        let mut cache = self.data.write().await;
-        cache.clear();
-        for (group, data) in schedules {
-            cache.insert(group, CachedSchedule::new(data));
-        }
-    }
-
-    /// Get cache status for debugging
-    async fn status(&self) -> String {
-        let cache = self.data.read().await;
-        if cache.is_empty() {
-            return "Empty".to_string();
-        }
-
-        // Find oldest entry and its timestamp
-        let oldest_entry = cache.values().min_by_key(|c| c.cached_at);
-
-        if let Some(entry) = oldest_entry {
-            // Convert to Kyiv time (UTC+2)
-            let kyiv_offset = Duration::hours(2);
-            let cached_at_kyiv = entry.cached_at + kyiv_offset;
-            let cached_time = cached_at_kyiv.format("%H:%M").to_string();
-
-            format!(
-                "{} груп | Оновлено: {} | Вік: {} хв | Refresh: {}",
-                cache.len(),
-                cached_time,
-                entry.age_minutes(),
-                if self.is_refreshing() { "⏳" } else { "✅" }
-            )
-        } else {
-            format!("{} groups", cache.len())
-        }
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// BOT DATA
-// ═══════════════════════════════════════════════════════════════════════════
-
-pub struct Data {
-    database: SqlitePool,
-    cache: Arc<ScheduleCache>,
-}
+use std::time::Duration;
+use tracing::{error, info, warn};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Context<'a> = poise::Context<'a, Data, Error>;
 
-// ═══════════════════════════════════════════════════════════════════════════
-// CACHE OPERATIONS (FIXED!)
-// ═══════════════════════════════════════════════════════════════════════════
+const CONSUMER: &str = "discord";
+const STREET_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+const STREET_WAIT: Duration = Duration::from_secs(30);
+const EMBED_COLOR: u32 = 0x3498db;
+const ALERT_COLOR: u32 = 0xe74c3c;
 
-/// Refresh cache in background (non-blocking for callers)
-async fn refresh_cache_if_needed(cache: &Arc<ScheduleCache>) {
-    // Quick check without locking
-    if !cache.needs_refresh().await {
-        return;
-    }
-
-    // Try to become the refresher
-    if !cache.try_start_refresh() {
-        // Someone else is already refreshing - that's fine, just return
-        info!("Cache refresh already in progress, skipping");
-        return;
-    }
-
-    info!("Starting cache refresh...");
-
-    match cache.fetch_all().await {
-        Ok(schedules) => {
-            info!("Fetched {} groups", schedules.len());
-            cache.update(schedules).await;
-        }
-        Err(e) => {
-            error!("Failed to fetch schedules: {}", e);
-        }
-    }
-
-    cache.finish_refresh();
-    info!("Cache refresh complete");
+#[derive(Clone)]
+pub struct Data {
+    data: Arc<DataClient>,
+    subs: SubscriptionDb,
+    notifier: Arc<Notifier>,
 }
 
-/// Get schedule for a group (FAST - returns from cache, triggers background refresh if needed)
-async fn get_schedule(cache: &Arc<ScheduleCache>, group: &str) -> Result<ScheduleData, Error> {
-    // First, try to get from cache
-    if let Some(data) = cache.get(group).await {
-        // Got data! Trigger background refresh if needed (non-blocking)
-        let cache_clone = cache.clone();
-        tokio::spawn(async move {
-            refresh_cache_if_needed(&cache_clone).await;
-        });
+// ═══════════════════════════════════════════════════════════════════════════
+// HELPERS
+// ═══════════════════════════════════════════════════════════════════════════
 
-        info!("Cache HIT for {}", group);
-        return Ok(data);
-    }
-
-    // Cache miss - need to wait for data
-    info!("Cache MISS for {} - waiting for refresh", group);
-
-    // If no one is refreshing yet, start it
-    if cache.try_start_refresh() {
-        info!("Starting initial cache load...");
-
-        match cache.fetch_all().await {
-            Ok(schedules) => {
-                cache.update(schedules).await;
-            }
-            Err(e) => {
-                cache.finish_refresh();
-                return Err(e);
-            }
-        }
-
-        cache.finish_refresh();
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
     } else {
-        // Wait for other refresh to complete
-        info!("Waiting for ongoing refresh...");
-        while cache.is_refreshing() {
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        }
+        format!("{}…", s.chars().take(max - 1).collect::<String>())
     }
-
-    // Now try to get from cache
-    cache
-        .get(group)
-        .await
-        .ok_or_else(|| format!("Group '{}' not found", group).into())
 }
 
-/// Get list of groups (FAST)
-async fn get_groups(cache: &Arc<ScheduleCache>) -> Result<Vec<String>, Error> {
-    // Try from cache first
-    let groups = cache.get_groups().await;
-    if !groups.is_empty() {
-        // Trigger background refresh if needed
-        let cache_clone = cache.clone();
-        tokio::spawn(async move {
-            refresh_cache_if_needed(&cache_clone).await;
-        });
-        return Ok(groups);
-    }
-
-    // Empty cache - need to load
-    if cache.try_start_refresh() {
-        match cache.fetch_all().await {
-            Ok(schedules) => {
-                cache.update(schedules).await;
-            }
-            Err(e) => {
-                cache.finish_refresh();
-                return Err(e);
-            }
-        }
-
-        cache.finish_refresh();
-    } else {
-        while cache.is_refreshing() {
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        }
-    }
-
-    Ok(cache.get_groups().await)
+fn embed(title: &str, description: &str, color: u32) -> serenity::CreateEmbed {
+    serenity::CreateEmbed::new()
+        .title(truncate(title, 250))
+        .description(truncate(description, 4000))
+        .color(color)
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// EMBED BUILDER
-// ═══════════════════════════════════════════════════════════════════════════
-
-fn build_schedule_embed(data: &ScheduleData) -> serenity::CreateEmbed {
-    let mut embed = serenity::CreateEmbed::new()
-        .title(format!("⚡ Графік: {}", data.group))
-        .color(0x3498db)
+async fn group_embed(d: &Data, group: &str) -> serenity::CreateEmbed {
+    let s = d.data.schedules().await;
+    let title = groups::display_name(group, &s.group_names);
+    match s.schedules.get(group) {
+        Some(data) => embed(
+            &format!("⚡ {}", title),
+            &render::render_days(&DiscordMd, data, &kyiv_today(), &Default::default()),
+            EMBED_COLOR,
+        )
         .footer(serenity::CreateEmbedFooter::new(format!(
-            "🕐 {} | 💾 Кеш",
-            data.update_time
-        )));
+            "🕐 Графік ДТЕК від {}",
+            s.fact_update
+        ))),
+        None => embed(
+            &format!("⚠️ {}", title),
+            "Для цієї черги немає даних у поточних графіках ДТЕК. Перевірте свою адресу: `/dtek_адреса`.",
+            ALERT_COLOR,
+        ),
+    }
+}
 
-    let mut dates: Vec<_> = data.schedules.keys().collect();
-    dates.sort();
-
-    for (i, date) in dates.iter().enumerate() {
-        if i >= 2 {
-            break; // Show only 2 days
-        }
-
-        if let Some(day) = data.schedules.get(*date) {
-            let mut text = String::from("```\n");
-
-            for hour in &day.hours {
-                let status_short = match hour.status {
-                    dtek_parse::OutageStatus::Yes => "✅",
-                    dtek_parse::OutageStatus::No => "❌",
-                    dtek_parse::OutageStatus::Maybe => "⚠️",
-                    dtek_parse::OutageStatus::First => "⬅️",
-                    dtek_parse::OutageStatus::Second => "➡️",
-                    _ => "❓",
-                };
-                text.push_str(&format!("{} {}\n", hour.time_range, status_short));
-            }
-
-            text.push_str("```");
-            embed = embed.field(format!("📅 {}", day.date), text, true);
+async fn address_embed(
+    d: &Data,
+    key: &AddressKey,
+    sh: &StreetHouses,
+    house: &str,
+) -> serenity::CreateEmbed {
+    let info = &sh.houses[house];
+    let cek = d.data.cek_text().await;
+    let mut text =
+        render::render_house(&DiscordMd, key, info, &sh.update_timestamp, cek.as_deref());
+    let s = d.data.schedules().await;
+    for g in &info.groups {
+        if let Some(data) = s.schedules.get(g) {
+            text.push_str(&format!(
+                "\n**{}**\n{}",
+                DiscordMd.esc(&groups::display_name(g, &s.group_names)),
+                render::render_days(&DiscordMd, data, &kyiv_today(), &Default::default())
+            ));
         }
     }
+    let color = if info.has_outage() {
+        ALERT_COLOR
+    } else {
+        EMBED_COLOR
+    };
+    embed("🏠 Адреса", &text, color)
+}
 
-    embed
+fn string_option(interaction: &serenity::CommandInteraction, name: &str) -> Option<String> {
+    interaction
+        .data
+        .options
+        .iter()
+        .find(|o| o.name == name)
+        .and_then(|o| match &o.value {
+            serenity::CommandDataOptionValue::String(s) => Some(s.clone()),
+            serenity::CommandDataOptionValue::Autocomplete { value, .. } => Some(value.clone()),
+            _ => None,
+        })
+}
+
+fn option_from_ctx(ctx: Context<'_>, name: &str) -> Option<String> {
+    match ctx {
+        poise::Context::Application(actx) => string_option(actx.interaction, name),
+        _ => None,
+    }
+}
+
+fn resolve_city(cat: &StreetCatalog, input: &str) -> Option<usize> {
+    cat.city_index(input)
+        .or_else(|| cat.search_cities(input, 1).first().copied())
+}
+
+fn resolve_street(cat: &StreetCatalog, ci: usize, input: &str) -> Option<usize> {
+    if cat.city_without_streets(ci) {
+        return Some(0);
+    }
+    cat.street_index(ci, input)
+        .or_else(|| cat.search_streets(ci, input, 1).first().copied())
+}
+
+fn street_name(cat: &StreetCatalog, ci: usize, si: usize) -> String {
+    if cat.city_without_streets(ci) {
+        String::new()
+    } else {
+        cat.street(ci, si).unwrap_or_default().to_string()
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AUTOCOMPLETE
+// ═══════════════════════════════════════════════════════════════════════════
+
+async fn ac_group(ctx: Context<'_>, partial: &str) -> serenity::CreateAutocompleteResponse {
+    let s = ctx.data().data.schedules().await;
+    let mut ids: Vec<String> = s.schedules.keys().cloned().collect();
+    groups::sort_groups(&mut ids);
+    let p = partial.trim().to_lowercase();
+    let choices = ids
+        .into_iter()
+        .filter(|g| {
+            p.is_empty()
+                || groups::short_label(g).to_lowercase().starts_with(&p)
+                || g.to_lowercase().contains(&p)
+        })
+        .take(25)
+        .map(|g| serenity::AutocompleteChoice::new(groups::display_name(&g, &s.group_names), g))
+        .collect();
+    serenity::CreateAutocompleteResponse::new().set_choices(choices)
+}
+
+async fn ac_city(ctx: Context<'_>, partial: &str) -> serenity::CreateAutocompleteResponse {
+    let Some(cat) = ctx.data().data.catalog().await else {
+        return serenity::CreateAutocompleteResponse::new();
+    };
+    let choices = if partial.trim().is_empty() {
+        vec![]
+    } else {
+        cat.search_cities(partial, 25)
+            .into_iter()
+            .map(|ci| {
+                serenity::AutocompleteChoice::new(
+                    truncate(&cat.cities[ci], 100),
+                    truncate(&cat.cities[ci], 100),
+                )
+            })
+            .collect()
+    };
+    serenity::CreateAutocompleteResponse::new().set_choices(choices)
+}
+
+async fn ac_street(ctx: Context<'_>, partial: &str) -> serenity::CreateAutocompleteResponse {
+    let Some(cat) = ctx.data().data.catalog().await else {
+        return serenity::CreateAutocompleteResponse::new();
+    };
+    let Some(ci) = option_from_ctx(ctx, "місто").and_then(|c| resolve_city(&cat, &c)) else {
+        return serenity::CreateAutocompleteResponse::new();
+    };
+    if cat.city_without_streets(ci) {
+        return serenity::CreateAutocompleteResponse::new()
+            .set_choices(vec![serenity::AutocompleteChoice::new("(без вулиці)", "-")]);
+    }
+    let found = if partial.trim().is_empty() {
+        (0..cat.streets[ci].len().min(25)).collect()
+    } else {
+        cat.search_streets(ci, partial, 25)
+    };
+    let choices = found
+        .into_iter()
+        .map(|si| {
+            let s = truncate(&cat.streets[ci][si], 100);
+            serenity::AutocompleteChoice::new(s.clone(), s)
+        })
+        .collect();
+    serenity::CreateAutocompleteResponse::new().set_choices(choices)
+}
+
+async fn ac_house(ctx: Context<'_>, partial: &str) -> serenity::CreateAutocompleteResponse {
+    let d = ctx.data();
+    let Some(cat) = d.data.catalog().await else {
+        return serenity::CreateAutocompleteResponse::new();
+    };
+    let Some(ci) = option_from_ctx(ctx, "місто").and_then(|c| resolve_city(&cat, &c)) else {
+        return serenity::CreateAutocompleteResponse::new();
+    };
+    let street_input = option_from_ctx(ctx, "вулиця").unwrap_or_default();
+    let Some(si) = resolve_street(&cat, ci, &street_input) else {
+        return serenity::CreateAutocompleteResponse::new();
+    };
+    let city = cat.cities[ci].clone();
+    let street = street_name(&cat, ci, si);
+    // Must answer within 3 s: use the cache and queue a refresh in the background.
+    let cached = d
+        .data
+        .prefetch_street(&city, &street, Duration::from_secs(24 * 3600))
+        .await
+        .ok()
+        .flatten();
+    let choices = match cached {
+        Some(sh) => sh
+            .suggest_houses(partial, 25)
+            .into_iter()
+            .map(|h| {
+                let g = render::groups_label(&sh.houses[h].groups);
+                serenity::AutocompleteChoice::new(format!("{} (черга {})", h, g), h.clone())
+            })
+            .collect(),
+        None => vec![serenity::AutocompleteChoice::new(
+            "⏳ Завантажую список будинків… введіть номер вручну",
+            if partial.is_empty() {
+                "?".to_string()
+            } else {
+                partial.to_string()
+            },
+        )],
+    };
+    serenity::CreateAutocompleteResponse::new().set_choices(choices)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
 // COMMANDS
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Вибрати групу (кнопки)
+fn group_picker(ids: &[String]) -> Vec<serenity::CreateActionRow> {
+    ids.chunks(25)
+        .take(5)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let options = chunk
+                .iter()
+                .map(|g| serenity::CreateSelectMenuOption::new(groups::short_label(g), g.clone()))
+                .collect();
+            serenity::CreateActionRow::SelectMenu(
+                serenity::CreateSelectMenu::new(
+                    format!("dtek_pick:{}", i),
+                    serenity::CreateSelectMenuKind::String { options },
+                )
+                .placeholder("Оберіть чергу"),
+            )
+        })
+        .collect()
+}
+
+fn group_buttons(group: &str, subscribed: bool) -> Vec<serenity::CreateActionRow> {
+    let b = if subscribed {
+        serenity::CreateButton::new(format!("dug:{}", group))
+            .label("🔕 Відписатися")
+            .style(serenity::ButtonStyle::Secondary)
+    } else {
+        serenity::CreateButton::new(format!("dsg:{}", group))
+            .label("🔔 Підписатися")
+            .style(serenity::ButtonStyle::Primary)
+    };
+    vec![serenity::CreateActionRow::Buttons(vec![b])]
+}
+
+/// Вибрати чергу та переглянути графік
 #[poise::command(slash_command, rename = "dtek")]
 async fn dtek_interactive(ctx: Context<'_>) -> Result<(), Error> {
     ctx.defer().await?;
-
-    let groups = get_groups(&ctx.data().cache).await?;
-
-    let mut components = vec![];
-    let mut current_row = vec![];
-
-    for (i, group) in groups.iter().enumerate() {
-        current_row.push(
-            serenity::CreateButton::new(format!("dtek:{}", group))
-                .label(group)
-                .style(serenity::ButtonStyle::Primary),
-        );
-
-        if (i + 1) % 4 == 0 || i == groups.len() - 1 {
-            components.push(serenity::CreateActionRow::Buttons(current_row.clone()));
-            current_row.clear();
-        }
-
-        if components.len() >= 5 {
-            break;
-        }
+    let s = ctx
+        .data()
+        .data
+        .wait_for_schedules(Duration::from_secs(20))
+        .await;
+    let mut ids: Vec<String> = s.schedules.keys().cloned().collect();
+    groups::sort_groups(&mut ids);
+    if ids.is_empty() {
+        ctx.say("⏳ Дані ще завантажуються, спробуйте за хвилину.")
+            .await?;
+        return Ok(());
     }
-
-    let reply = poise::CreateReply::default()
-        .content("⚡ **Виберіть групу відключень:**")
-        .components(components);
-
-    ctx.send(reply).await?;
+    ctx.send(
+        poise::CreateReply::default()
+            .content(format!(
+                "⚡ **Оберіть чергу** ({} черг, графік ДТЕК від {})",
+                ids.len(),
+                s.fact_update
+            ))
+            .components(group_picker(&ids)),
+    )
+    .await?;
     Ok(())
 }
 
-/// Графік за групою
+/// Графік за чергою
 #[poise::command(slash_command, rename = "dtek_група")]
 async fn dtek_group(
     ctx: Context<'_>,
-    #[description = "Група (напр. GPV1.1)"] group: String,
+    #[description = "Черга (напр. 14.1)"]
+    #[autocomplete = "ac_group"]
+    group: String,
 ) -> Result<(), Error> {
     ctx.defer().await?;
-
-    let data = get_schedule(&ctx.data().cache, &group).await?;
-    let embed = build_schedule_embed(&data);
-
-    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    let id = groups::normalize_group_input(&group).unwrap_or(group);
+    let user = ctx.author().id.get() as i64;
+    let subscribed = ctx.data().subs.user_groups(user).await?.contains(&id);
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(group_embed(ctx.data(), &id).await)
+            .components(group_buttons(&id, subscribed)),
+    )
+    .await?;
     Ok(())
 }
 
-/// Встановити улюблену групу
+/// Пошук за адресою: черга будинку та аварійні відключення
+#[poise::command(slash_command, rename = "dtek_адреса")]
+async fn dtek_address(
+    ctx: Context<'_>,
+    #[description = "Населений пункт"]
+    #[autocomplete = "ac_city"]
+    #[rename = "місто"]
+    city: String,
+    #[description = "Вулиця"]
+    #[autocomplete = "ac_street"]
+    #[rename = "вулиця"]
+    street: String,
+    #[description = "Будинок"]
+    #[autocomplete = "ac_house"]
+    #[rename = "будинок"]
+    house: String,
+) -> Result<(), Error> {
+    ctx.defer().await?;
+    let d = ctx.data();
+    let Some(cat) = d.data.catalog().await else {
+        ctx.say("⏳ Довідник адрес ще завантажується, спробуйте за хвилину.")
+            .await?;
+        return Ok(());
+    };
+    let Some(ci) = resolve_city(&cat, &city) else {
+        ctx.say(format!("🤷 Населений пункт «{}» не знайдено.", city))
+            .await?;
+        return Ok(());
+    };
+    let Some(si) = resolve_street(&cat, ci, &street) else {
+        ctx.say(format!(
+            "🤷 Вулицю «{}» у {} не знайдено.",
+            street, cat.cities[ci]
+        ))
+        .await?;
+        return Ok(());
+    };
+    let city_name = cat.cities[ci].clone();
+    let street = street_name(&cat, ci, si);
+    let sh = match d
+        .data
+        .street_houses(&city_name, &street, STREET_MAX_AGE, STREET_WAIT)
+        .await
+    {
+        Ok(sh) => sh,
+        Err(e) => {
+            ctx.say(format!("❌ Не вдалося отримати дані ДТЕК: {}", e))
+                .await?;
+            return Ok(());
+        }
+    };
+    let Some(house_name) = sh.find_house(&house).cloned() else {
+        let hints: Vec<String> = sh.suggest_houses(&house, 15).into_iter().cloned().collect();
+        ctx.say(format!(
+            "🤷 Будинку «{}» немає у списку ДТЕК. {}",
+            house,
+            if hints.is_empty() {
+                String::new()
+            } else {
+                format!("Схожі: {}", hints.join(", "))
+            }
+        ))
+        .await?;
+        return Ok(());
+    };
+    let key = AddressKey::new(&city_name, &street, &house_name);
+    let user = ctx.author().id.get() as i64;
+    let button = match d.subs.find_address_sub(user, &key).await? {
+        Some(s) => serenity::CreateButton::new(format!("dsu:{}", s.id))
+            .label("🔕 Відписатися від адреси")
+            .style(serenity::ButtonStyle::Secondary),
+        None => serenity::CreateButton::new(truncate(
+            &format!("dsa:{}:{}:{}:{}", cat.tag(), ci, si, house_name),
+            100,
+        ))
+        .label("🔔 Підписатися на адресу (DM)")
+        .style(serenity::ButtonStyle::Primary),
+    };
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(address_embed(d, &key, &sh, &house_name).await)
+            .components(vec![serenity::CreateActionRow::Buttons(vec![button])]),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn editor_reply(
+    d: &Data,
+    user: i64,
+) -> Result<(String, Vec<serenity::CreateActionRow>), Error> {
+    let user_groups = d.subs.user_groups(user).await?;
+    let addresses = d.subs.user_addresses(user).await?;
+    let s = d.data.schedules().await;
+    let mut text =
+        String::from("⚙️ **Ваші підписки** (сповіщення приходять у приватні повідомлення)\n");
+    if user_groups.is_empty() && addresses.is_empty() {
+        text.push_str(
+            "\nПідписок немає. Додайте: `/dtek_група` або `/dtek_адреса` → кнопка «Підписатися».",
+        );
+    }
+    let mut buttons: Vec<serenity::CreateButton> = Vec::new();
+    if !user_groups.is_empty() {
+        text.push_str("\n**Черги:**\n");
+        for g in &user_groups {
+            let stale = !s.schedules.is_empty() && !s.schedules.contains_key(g);
+            text.push_str(&format!(
+                "• {}{}\n",
+                groups::short_label(g),
+                if stale {
+                    " — ⚠️ немає в поточних графіках"
+                } else {
+                    ""
+                }
+            ));
+            buttons.push(
+                serenity::CreateButton::new(format!("dsd:g:{}", g))
+                    .label(format!("❌ {}", groups::short_label(g)))
+                    .style(if stale {
+                        serenity::ButtonStyle::Danger
+                    } else {
+                        serenity::ButtonStyle::Secondary
+                    }),
+            );
+        }
+    }
+    if !addresses.is_empty() {
+        text.push_str("\n**Адреси:**\n");
+        for a in &addresses {
+            text.push_str(&format!("• {}\n", DiscordMd.esc(&a.key.display())));
+            buttons.push(
+                serenity::CreateButton::new(format!("dsd:a:{}", a.id))
+                    .label(truncate(
+                        &format!("❌ {}, {}", a.key.street, a.key.house),
+                        80,
+                    ))
+                    .style(serenity::ButtonStyle::Secondary),
+            );
+        }
+    }
+    let rows = buttons
+        .chunks(5)
+        .take(5)
+        .map(|c| serenity::CreateActionRow::Buttons(c.to_vec()))
+        .collect();
+    Ok((text, rows))
+}
+
+/// Редагувати підписки (черги та адреси)
+#[poise::command(slash_command, rename = "dtek_підписки", ephemeral)]
+async fn dtek_subs(ctx: Context<'_>) -> Result<(), Error> {
+    let (text, rows) = editor_reply(ctx.data(), ctx.author().id.get() as i64).await?;
+    ctx.send(
+        poise::CreateReply::default()
+            .content(text)
+            .components(rows)
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Підписатися на чергу (сповіщення в DM)
 #[poise::command(slash_command, rename = "dtek_встановити")]
 async fn dtek_set_favorite(
     ctx: Context<'_>,
-    #[description = "Група"] group: String,
+    #[description = "Черга"]
+    #[autocomplete = "ac_group"]
+    group: String,
 ) -> Result<(), Error> {
-    let user_id = ctx.author().id.get() as i64;
-
-    sqlx::query(
-        "INSERT INTO user_groups (user_id, favorite_group) VALUES (?, ?)
-         ON CONFLICT(user_id) DO UPDATE SET favorite_group = ?",
-    )
-    .bind(user_id)
-    .bind(&group)
-    .bind(&group)
-    .execute(&ctx.data().database)
+    let id = groups::normalize_group_input(&group).unwrap_or(group);
+    let user = ctx.author().id.get() as i64;
+    ctx.data().subs.subscribe_group(user, user, &id).await?;
+    ctx.say(format!(
+        "✅ Підписано на **{}**. Сповіщення про зміни прийдуть у DM.",
+        groups::short_label(&id)
+    ))
     .await?;
-
-    ctx.say(format!("✅ Улюблена група: **{}**", group))
-        .await?;
     Ok(())
 }
 
-/// Моя улюблена група
+/// Графіки за моїми підписками
 #[poise::command(slash_command, rename = "dtek_моя")]
-async fn dtek_my_group(ctx: Context<'_>) -> Result<(), Error> {
-    let user_id = ctx.author().id.get() as i64;
-
-    let row = sqlx::query("SELECT favorite_group FROM user_groups WHERE user_id = ?")
-        .bind(user_id)
-        .fetch_optional(&ctx.data().database)
-        .await?;
-
-    match row {
-        Some(r) => {
-            let group: String = r.try_get("favorite_group")?;
-            ctx.defer().await?;
-
-            let data = get_schedule(&ctx.data().cache, &group).await?;
-            let embed = build_schedule_embed(&data);
-
-            ctx.send(poise::CreateReply::default().embed(embed)).await?;
-        }
-        None => {
-            ctx.say("❌ Спочатку встановіть групу: `/dtek_встановити`")
-                .await?;
+async fn dtek_my(ctx: Context<'_>) -> Result<(), Error> {
+    ctx.defer().await?;
+    let d = ctx.data();
+    let user = ctx.author().id.get() as i64;
+    let user_groups = d.subs.user_groups(user).await?;
+    let addresses = d.subs.user_addresses(user).await?;
+    if user_groups.is_empty() && addresses.is_empty() {
+        ctx.say("📭 Підписок немає: `/dtek_група`, `/dtek_адреса` або `/dtek_встановити`.")
+            .await?;
+        return Ok(());
+    }
+    let mut embeds = Vec::new();
+    for g in &user_groups {
+        embeds.push(group_embed(d, g).await);
+    }
+    for a in &addresses {
+        match d
+            .data
+            .street_houses(&a.key.city, &a.key.street, STREET_MAX_AGE, STREET_WAIT)
+            .await
+        {
+            Ok(sh) => match sh.find_house(&a.key.house) {
+                Some(h) => embeds.push(address_embed(d, &a.key, &sh, &h.clone()).await),
+                None => embeds.push(embed(
+                    "⚠️ Адреса",
+                    &format!("{} — будинку немає у списку ДТЕК", a.key.display()),
+                    ALERT_COLOR,
+                )),
+            },
+            Err(e) => embeds.push(embed(
+                "⚠️ Адреса",
+                &format!("{}: {}", a.key.display(), e),
+                ALERT_COLOR,
+            )),
         }
     }
-
+    for chunk in embeds.chunks(10) {
+        let mut reply = poise::CreateReply::default();
+        for e in chunk {
+            reply = reply.embed(e.clone());
+        }
+        ctx.send(reply).await?;
+    }
     Ok(())
 }
 
-/// Статус кешу
+/// Стан бота
 #[poise::command(slash_command, rename = "dtek_статус")]
 async fn dtek_status(ctx: Context<'_>) -> Result<(), Error> {
-    let status = ctx.data().cache.status().await;
-    ctx.say(format!("📊 Кеш: {}", status)).await?;
+    let st = ctx.data().data.status().await;
+    let (users, g, a) = ctx.data().subs.counts().await?;
+    let age = if st.checked_at > 0 {
+        format!(
+            "{} хв тому",
+            (chrono::Utc::now().timestamp() - st.checked_at) / 60
+        )
+    } else {
+        "ще не перевірявся".into()
+    };
+    ctx.say(format!(
+        "📊 Джерело: {}\nГрафік ДТЕК від: {}\nПеревірено: {}\nЧерг: {} | Населених пунктів: {}\nПідписки: {} користувачів, {} черг, {} адрес",
+        st.mode.describe(),
+        st.fact_update,
+        age,
+        st.groups,
+        st.catalog_size,
+        users,
+        g,
+        a
+    ))
+    .await?;
     Ok(())
 }
 
-/// Очистити кеш (тільки адміни)
-#[poise::command(slash_command, rename = "dtek_очистити", required_permissions = "ADMINISTRATOR")]
+/// Примусово перевірити оновлення (тільки адміни)
+#[poise::command(
+    slash_command,
+    rename = "dtek_очистити",
+    required_permissions = "ADMINISTRATOR"
+)]
 async fn dtek_clear_cache(ctx: Context<'_>) -> Result<(), Error> {
     ctx.defer().await?;
-
-    // Force refresh
-    if ctx.data().cache.try_start_refresh() {
-        match ctx.data().cache.fetch_all().await {
-            Ok(schedules) => {
-                ctx.data().cache.update(schedules).await;
-                ctx.data().cache.finish_refresh();
-                ctx.say("✅ Кеш оновлено").await?;
-            }
-            Err(e) => {
-                ctx.data().cache.finish_refresh();
-                ctx.say(format!("❌ Помилка: {}", e)).await?;
-            }
+    let before = ctx.data().data.schedules().await.checked_at;
+    ctx.data().data.request_refresh().await?;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = ctx.data().data.reload().await;
+        if ctx.data().data.schedules().await.checked_at > before {
+            ctx.say("✅ Дані перевірено").await?;
+            return Ok(());
         }
-    } else {
-        ctx.say("⏳ Оновлення вже в процесі").await?;
     }
-
+    ctx.say("⏳ Запит надіслано, дані оновляться найближчим часом")
+        .await?;
     Ok(())
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// BUTTON HANDLER
+// COMPONENTS
 // ═══════════════════════════════════════════════════════════════════════════
 
-async fn handle_button(
+async fn reply_ephemeral(
     ctx: &serenity::Context,
-    interaction: &serenity::ComponentInteraction,
-    data: &Data,
+    i: &serenity::ComponentInteraction,
+    text: &str,
 ) -> Result<(), Error> {
-    let custom_id = &interaction.data.custom_id;
+    i.create_response(
+        ctx,
+        serenity::CreateInteractionResponse::Message(
+            serenity::CreateInteractionResponseMessage::new()
+                .content(text)
+                .ephemeral(true),
+        ),
+    )
+    .await?;
+    Ok(())
+}
 
-    if let Some(group) = custom_id.strip_prefix("dtek:") {
-        // Defer response
-        interaction
-            .create_response(
+async fn handle_component(
+    ctx: &serenity::Context,
+    i: &serenity::ComponentInteraction,
+    d: &Data,
+) -> Result<(), Error> {
+    let id = i.data.custom_id.as_str();
+    let user = i.user.id.get() as i64;
+    let parts: Vec<&str> = id.split(':').collect();
+    match parts[0] {
+        "dtek_pick" => {
+            let serenity::ComponentInteractionDataKind::StringSelect { values } = &i.data.kind
+            else {
+                return Ok(());
+            };
+            let Some(group) = values.first() else {
+                return Ok(());
+            };
+            let subscribed = d.subs.user_groups(user).await?.contains(group);
+            i.create_response(
                 ctx,
-                serenity::CreateInteractionResponse::Defer(
-                    serenity::CreateInteractionResponseMessage::new(),
+                serenity::CreateInteractionResponse::Message(
+                    serenity::CreateInteractionResponseMessage::new()
+                        .embed(group_embed(d, group).await)
+                        .components(group_buttons(group, subscribed)),
                 ),
             )
             .await?;
-
-        // Get from cache (FAST!)
-        match get_schedule(&data.cache, group).await {
-            Ok(schedule) => {
-                let embed = build_schedule_embed(&schedule);
-
-                interaction
-                    .create_followup(ctx, serenity::CreateInteractionResponseFollowup::new().embed(embed))
-                    .await?;
-            }
-            Err(e) => {
-                interaction
-                    .create_followup(
-                        ctx,
-                        serenity::CreateInteractionResponseFollowup::new()
-                            .content(format!("❌ {}", e))
-                            .ephemeral(true),
-                    )
-                    .await?;
+        }
+        "dsg" | "dug" => {
+            let group = parts[1..].join(":");
+            if parts[0] == "dsg" {
+                d.subs.subscribe_group(user, user, &group).await?;
+                reply_ephemeral(
+                    ctx,
+                    i,
+                    &format!(
+                        "✅ Підписано на {}. Сповіщення прийдуть у DM.",
+                        groups::short_label(&group)
+                    ),
+                )
+                .await?;
+            } else {
+                d.subs.unsubscribe_group(user, &group).await?;
+                reply_ephemeral(
+                    ctx,
+                    i,
+                    &format!("🔕 Відписано від {}", groups::short_label(&group)),
+                )
+                .await?;
             }
         }
+        "dsa" => {
+            let (Some(tag), Some(ci), Some(si)) = (
+                parts.get(1),
+                parts.get(2).and_then(|v| v.parse::<usize>().ok()),
+                parts.get(3).and_then(|v| v.parse::<usize>().ok()),
+            ) else {
+                return reply_ephemeral(ctx, i, "Некоректна кнопка").await;
+            };
+            let house = parts[4..].join(":");
+            let Some(cat) = d.data.catalog().await.filter(|c| c.tag() == *tag) else {
+                return reply_ephemeral(ctx, i, "Довідник адрес оновився — повторіть пошук").await;
+            };
+            let Some(city) = cat.city(ci).map(|c| c.to_string()) else {
+                return reply_ephemeral(ctx, i, "Застаріла кнопка").await;
+            };
+            let key = AddressKey::new(&city, &street_name(&cat, ci, si), &house);
+            let text = match d.subs.subscribe_address(user, user, &key).await? {
+                AddAddress::Added(_) | AddAddress::AlreadyExists(_) => {
+                    if let Ok(Some(sh)) = d.data.cached_street(&key.city, &key.street).await
+                        && let Some(h) = sh.find_house(&key.house)
+                        && d.subs.address_snapshot(&key).await?.is_none()
+                    {
+                        d.subs.save_address_snapshot(&key, &sh.houses[h]).await?;
+                    }
+                    let _ = d.notifier.sync_watch_list().await;
+                    format!(
+                        "✅ Підписано на {}. Сповіщення прийдуть у DM.",
+                        key.display()
+                    )
+                }
+                AddAddress::LimitReached => {
+                    "Досягнуто ліміт адрес. Видаліть зайві: `/dtek_підписки`.".to_string()
+                }
+            };
+            reply_ephemeral(ctx, i, &text).await?;
+        }
+        "dsu" => {
+            let removed = d
+                .subs
+                .unsubscribe_address(
+                    user,
+                    parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(-1),
+                )
+                .await?;
+            let _ = d.notifier.sync_watch_list().await;
+            reply_ephemeral(
+                ctx,
+                i,
+                if removed {
+                    "🔕 Відписано від адреси"
+                } else {
+                    "Підписки вже немає"
+                },
+            )
+            .await?;
+        }
+        "dsd" => {
+            match parts.get(1).copied() {
+                Some("g") => {
+                    d.subs
+                        .unsubscribe_group(user, &parts[2..].join(":"))
+                        .await?;
+                }
+                Some("a") => {
+                    d.subs
+                        .unsubscribe_address(
+                            user,
+                            parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(-1),
+                        )
+                        .await?;
+                    let _ = d.notifier.sync_watch_list().await;
+                }
+                _ => {}
+            }
+            let (text, rows) = editor_reply(d, user).await?;
+            i.create_response(
+                ctx,
+                serenity::CreateInteractionResponse::UpdateMessage(
+                    serenity::CreateInteractionResponseMessage::new()
+                        .content(text)
+                        .components(rows),
+                ),
+            )
+            .await?;
+        }
+        _ => {}
     }
-
     Ok(())
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// MAIN
+// NOTIFICATIONS (DM)
 // ═══════════════════════════════════════════════════════════════════════════
+
+async fn notifier_loop(http: Arc<serenity::Http>, d: Arc<Data>) {
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    loop {
+        match d.notifier.tick(&DiscordMd).await {
+            Ok(messages) => {
+                for o in messages {
+                    let mut msg = serenity::CreateMessage::new().embed(embed(
+                        "🔔 DTEK",
+                        &o.text,
+                        EMBED_COLOR,
+                    ));
+                    match &o.kind {
+                        OutKind::Address { sub_id } => {
+                            msg = msg.components(vec![serenity::CreateActionRow::Buttons(vec![
+                                serenity::CreateButton::new(format!("dsu:{}", sub_id))
+                                    .label("🔕 Відписатися")
+                                    .style(serenity::ButtonStyle::Secondary),
+                            ])]);
+                        }
+                        OutKind::StaleGroup { group } => {
+                            msg = msg
+                                .content("Знайдіть свою адресу: `/dtek_адреса`")
+                                .components(vec![serenity::CreateActionRow::Buttons(vec![
+                                    serenity::CreateButton::new(format!("dsd:g:{}", group))
+                                        .label(format!("🗑 Видалити {}", groups::short_label(group)))
+                                        .style(serenity::ButtonStyle::Danger),
+                                ])]);
+                        }
+                        OutKind::Schedule { .. } => {}
+                    }
+                    let user = serenity::UserId::new(o.user_id as u64);
+                    let result = async {
+                        let channel = user.create_dm_channel(http.as_ref()).await?;
+                        channel.send_message(http.as_ref(), msg).await
+                    }
+                    .await;
+                    if let Err(e) = result {
+                        warn!("DM to {} failed: {}", o.user_id, e);
+                    }
+                    // DMs fail mostly for permanent reasons (closed DMs): record anyway
+                    if let Err(e) = d.notifier.confirm(&o).await {
+                        error!("Failed to record delivery: {}", e);
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+            Err(e) => error!("Notifier tick failed: {}", e),
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
+/// Migrate v0.2 favorites (`user_groups`) into group subscriptions.
+async fn migrate_favorites(subs: &SubscriptionDb) {
+    let exists =
+        sqlx::query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'user_groups'")
+            .fetch_optional(subs.pool())
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+    if !exists {
+        return;
+    }
+    let result = sqlx::query(
+        "INSERT OR IGNORE INTO subscriptions (user_id, chat_id, group_name)
+         SELECT user_id, user_id, favorite_group FROM user_groups",
+    )
+    .execute(subs.pool())
+    .await;
+    match result {
+        Ok(r) if r.rows_affected() > 0 => info!(
+            "Migrated {} favorite groups into subscriptions",
+            r.rows_affected()
+        ),
+        Ok(_) => {}
+        Err(e) => warn!("Favorite migration failed: {}", e),
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    dotenvy::dotenv().ok();
+    dtek_parse::init_logging("info,discord_bot=info,dtek_parse=info,serenity=warn,sqlx=warn");
+    let token = std::env::var("DISCORD_TOKEN").expect("DISCORD_TOKEN not set");
+    let database_url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "sqlite:discord_bot.db?mode=rwc".to_string());
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("discord_bot=info".parse().unwrap()),
-        )
-        .init();
-
-    let token = env::var("DISCORD_TOKEN").expect("DISCORD_TOKEN not set");
-
-    let cache_duration: i64 = env::var("CACHE_DURATION_MINUTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
-
-    info!("Cache duration: {} minutes", cache_duration);
-
-    // Database
-    let database_url =
-        env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:discord_bot.db?mode=rwc".to_string());
-
-    let db = SqlitePoolOptions::new()
-        .max_connections(5)
-        .connect(&database_url)
-        .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS user_groups (
-            user_id INTEGER PRIMARY KEY,
-            favorite_group TEXT NOT NULL
-        )",
-    )
-    .execute(&db)
-    .await?;
-
-    // Optional external schedule DB
-    let schedule_db = if let Ok(url) = env::var("SCHEDULE_DB_URL") {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(3)
-            .connect(&url)
-            .await?;
-        info!("Using external schedule DB: {}", url);
-        Some(pool)
-    } else {
-        None
+    let db = connect_sqlite(&database_url, 5).await?;
+    let subs = SubscriptionDb::open(db).await?;
+    migrate_favorites(&subs).await;
+    let data = DataClient::start(DataConfig::from_env(&database_url, "discord-bot")?).await?;
+    let notifier = Arc::new(Notifier::new(data.clone(), subs.clone(), CONSUMER));
+    let shared = Data {
+        data,
+        subs,
+        notifier,
     };
-
-    // Cache
-    let cache = Arc::new(ScheduleCache::new(cache_duration, schedule_db));
-
-    // Pre-warm cache
-    info!("Pre-warming cache...");
-    refresh_cache_if_needed(&cache).await;
-
-    let data = Data {
-        database: db,
-        cache: cache.clone(),
-    };
+    let framework_data = shared.clone();
 
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
             commands: vec![
                 dtek_interactive(),
                 dtek_group(),
+                dtek_address(),
+                dtek_subs(),
                 dtek_set_favorite(),
-                dtek_my_group(),
+                dtek_my(),
                 dtek_status(),
                 dtek_clear_cache(),
             ],
-            event_handler: |ctx, event, _framework, data| {
+            event_handler: |framework, event| {
                 Box::pin(async move {
-                    if let poise::serenity_prelude::FullEvent::InteractionCreate { interaction } =
-                        event
+                    if let serenity::FullEvent::InteractionCreate { interaction } = event
+                        && let Some(component) = interaction.as_message_component()
+                        && let Err(e) = handle_component(
+                            framework.serenity_context,
+                            component,
+                            framework.user_data,
+                        )
+                        .await
                     {
-                        if let Some(component) = interaction.as_message_component() {
-                            if let Err(e) = handle_button(ctx, component, data).await {
-                                error!("Button error: {}", e);
-                            }
-                        }
+                        error!("Component error: {}", e);
                     }
                     Ok(())
                 })
             },
+            on_error: |err| {
+                Box::pin(async move {
+                    error!("Command error: {}", err);
+                    let _ = poise::builtins::on_error(err).await;
+                })
+            },
             ..Default::default()
         })
-        .setup(|ctx, _ready, framework| {
+        .setup(move |ctx, _ready, framework| {
             Box::pin(async move {
                 poise::builtins::register_globally(ctx, &framework.options().commands).await?;
-                info!("Bot ready!");
-                Ok(data)
+                info!("Bot ready");
+                Ok(framework_data)
             })
         })
         .build();
 
     let intents = serenity::GatewayIntents::non_privileged();
-
     let mut client = serenity::ClientBuilder::new(token, intents)
         .framework(framework)
         .await?;
+    tokio::spawn(notifier_loop(client.http.clone(), Arc::new(shared)));
 
     client.start().await?;
-
     Ok(())
 }

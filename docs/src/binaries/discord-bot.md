@@ -1,50 +1,31 @@
 # dtek-discord-bot
 
-A Discord bot with slash commands and interactive group-selection buttons.
-
-## Environment variables
-
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `DISCORD_TOKEN` | ✅ | — | Bot token from Discord Developer Portal |
-| `DATABASE_URL` | | `sqlite:discord_bot.db?mode=rwc` | Local SQLite for user favourite groups |
-| `CACHE_DURATION_MINUTES` | | `30` | Cache TTL in minutes |
-| `SCHEDULE_DB_URL` | | *(not set)* | Shared schedule DB path |
+Discord bot with the same data and subscription model as the Telegram bot.
+Notifications are sent as direct messages.
 
 ## Slash commands
 
 | Command | Description |
 |---------|-------------|
-| `/dtek` | Show group buttons (interactive) |
-| `/dtek_група <group>` | Show schedule for a specific group |
-| `/dtek_встановити <group>` | Set your favourite group |
-| `/dtek_моя` | Show schedule for your favourite group |
-| `/dtek_статус` | Cache status |
-| `/dtek_очистити` | Force cache refresh (admins only) |
+| `/dtek` | Group picker (select menus, any number of groups) |
+| `/dtek_група <черга>` | Schedule of a group (autocomplete) |
+| `/dtek_адреса <місто> <вулиця> <будинок>` | Address lookup with autocomplete on every field: group(s), emergency outage info, schedule, subscribe button |
+| `/dtek_підписки` | Subscription editor (ephemeral): remove groups / addresses |
+| `/dtek_встановити <черга>` | Subscribe to a group |
+| `/dtek_моя` | Schedules for all subscriptions |
+| `/dtek_статус` | Data source and freshness |
+| `/dtek_очистити` | Ask the producer for an immediate refresh (admins only) |
 
-## Local database schema
+House autocomplete answers from the store within Discord's 3-second limit and queues
+a refresh of the street in the background.
 
-```sql
-CREATE TABLE user_groups (
-    user_id        INTEGER PRIMARY KEY,
-    favorite_group TEXT NOT NULL
-);
-```
+## Local database
 
-## Cache behaviour
-
-The Discord bot uses an atomic `refresh_in_progress` flag to prevent multiple
-simultaneous refresh operations. When a cache miss occurs:
-
-1. First caller wins the `compare_exchange` lock and performs the fetch.
-2. Other concurrent callers wait by polling until `is_refreshing()` returns `false`.
-3. Expired cache triggers a **background** refresh — the stale data is served
-   immediately while the refresh runs.
+Same tables as the Telegram bot (`subscriptions`, `address_subscriptions`, snapshots).
+v0.2 favourites from `user_groups` are migrated into group subscriptions on start.
 
 ## Running
 
 ```bash
-DISCORD_TOKEN=MTI3... \
-DATABASE_URL=sqlite:ds_bot.db \
-./dtek-discord-bot
+DISCORD_TOKEN=MTI3... DATABASE_URL=sqlite:ds_bot.db ./dtek-discord-bot
 ```

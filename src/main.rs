@@ -2,9 +2,11 @@
 //!
 //! Command-line interface for the DTEK power outage schedule parser.
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
-use dtek_parse::DTEKParser;
+use dtek_parse::address::{AddressKey, StreetCatalog};
+use dtek_parse::render::{self, Plain};
+use dtek_parse::{DTEKParser, DtekSession, groups};
 
 #[derive(Parser)]
 #[command(name = "dtek-cli")]
@@ -22,27 +24,27 @@ enum Commands {
 
     /// Get schedule for a specific group
     Group {
-        /// Group name (e.g., GPV1.1, GPV2.3)
+        /// Group name (e.g., GPV14.1 or 14.1)
         group: String,
 
-        /// Show only outages (skip hours with power ON)
+        /// Show only outages (merged ranges)
         #[arg(short, long)]
         outages_only: bool,
     },
 
-    /// Get schedule by address
+    /// Address lookup: group of the house + emergency outage info (fuzzy names allowed)
     Address {
-        /// City (e.g., "м. Дніпро")
+        /// City (e.g., "Дніпро")
         city: String,
 
-        /// Street (e.g., "вул. Конотопська")
+        /// Street (e.g., "Конотопська"); use "" for settlements without streets
         street: String,
 
-        /// House number (e.g., "169")
-        house: String,
+        /// House number (e.g., "27"); omit to list houses
+        house: Option<String>,
     },
 
-    /// Get schedules for ALL groups at once (efficient!)
+    /// Get schedules for ALL groups at once
     AllGroups,
 
     /// List available cities
@@ -54,7 +56,7 @@ enum Commands {
 
     /// List streets in a city
     ListStreets {
-        /// City name
+        /// City name (fuzzy)
         city: String,
 
         /// Filter streets by name
@@ -66,172 +68,226 @@ enum Commands {
     TestBypass,
 }
 
-fn print_schedule(data: &dtek_parse::ScheduleData, outages_only: bool) {
-    if outages_only {
-        println!("{}", data.format_telegram());
-    } else {
-        println!("{}", data.format_full());
-    }
-}
-
 fn test_bypass_methods() -> Result<()> {
-    println!("╔══════════════════════════════════════════════════════════════════╗");
-    println!("║  ДІАГНОСТИКА МЕТОДІВ ОБХОДУ INCAPSULA                            ║");
-    println!("╚══════════════════════════════════════════════════════════════════╝\n");
-
-    // Check standard curl
-    println!("1. Стандартний curl:");
+    println!("Діагностика доступу до сайту ДТЕК\n");
     match std::process::Command::new("curl").arg("--version").output() {
         Ok(output) => {
             let version = String::from_utf8_lossy(&output.stdout);
-            let first_line = version.lines().next().unwrap_or("невідома версія");
-            println!("   ✅ {}", first_line);
-            println!("   ⚠️ Ефективність: ~10-30%");
+            println!("curl: ✅ {}", version.lines().next().unwrap_or("?"));
         }
-        Err(_) => println!("   ❌ Не встановлено"),
+        Err(_) => println!("curl: ❌ не встановлено (обов'язковий)"),
     }
-
-    println!();
-
-    // Check curl-impersonate
-    println!("2. curl-impersonate (Chrome 116):");
-    if std::path::Path::new("/usr/local/bin/curl_chrome116").exists() {
-        println!("   ✅ Встановлено: /usr/local/bin/curl_chrome116");
-        println!("   ✨ Ефективність: ~70%");
-    } else if std::path::Path::new("/usr/bin/curl-impersonate-chrome").exists() {
-        println!("   ✅ Встановлено: /usr/bin/curl-impersonate-chrome");
-        println!("   ✨ Ефективність: ~70%");
-    } else {
-        println!("   ❌ Не встановлено");
-        println!("   Встановлення:");
-        println!("   wget https://github.com/lwthiker/curl-impersonate/releases/download/v0.6.1/curl-impersonate-v0.6.1.x86_64-linux-gnu.tar.gz");
-        println!("   tar -xzf curl-impersonate-v0.6.1.x86_64-linux-gnu.tar.gz");
-        println!("   sudo cp curl_chrome116 /usr/local/bin/");
+    for p in [
+        "/usr/local/bin/curl_chrome116",
+        "/usr/local/bin/curl_chrome120",
+        "/usr/bin/curl-impersonate-chrome",
+    ] {
+        if std::path::Path::new(p).exists() {
+            println!("curl-impersonate: ✅ {}", p);
+        }
     }
-
-    println!();
-
-    // Check Chrome
-    println!("3. Chrome/Chromium (для headless browser):");
-    let chrome_found = std::process::Command::new("chromium-browser")
-        .arg("--version")
-        .output()
-        .ok()
-        .or_else(|| {
-            std::process::Command::new("google-chrome")
-                .arg("--version")
-                .output()
-                .ok()
-        });
-
-    if let Some(output) = chrome_found {
-        let version = String::from_utf8_lossy(&output.stdout);
-        println!("   ✅ {}", version.trim());
-    } else {
-        println!("   ❌ Не встановлено");
-        println!("   sudo apt install chromium-browser");
-    }
-
     #[cfg(feature = "browser")]
-    println!("   ✅ headless_chrome feature: УВІМКНЕНО");
+    println!("headless_chrome fallback: увімкнено");
     #[cfg(not(feature = "browser"))]
-    println!("   ⚠️ headless_chrome feature: ВИМКНЕНО (cargo build --features browser)");
+    println!("headless_chrome fallback: вимкнено (cargo build --features browser)");
 
-    println!();
-    println!("Рекомендації:");
-    println!("• Встановіть curl-impersonate для 70% успіху без браузера");
-    println!("• Скомпілюйте з --features browser для 100% надійності");
-
+    println!("\nПробне завантаження сторінки…");
+    let mut session = DtekSession::new();
+    match session.load_page() {
+        Ok(page) => println!(
+            "✅ OK: {} черг, {} населених пунктів, CSRF: {}",
+            page.snapshot.schedules.len(),
+            page.streets.len(),
+            if page.csrf_token.is_some() {
+                "є"
+            } else {
+                "немає"
+            }
+        ),
+        Err(e) => println!("❌ {}", e),
+    }
     Ok(())
 }
 
+fn resolve_city(cat: &StreetCatalog, query: &str) -> Result<usize> {
+    cat.city_index(query)
+        .or_else(|| cat.search_cities(query, 1).first().copied())
+        .ok_or_else(|| anyhow!("Населений пункт '{}' не знайдено", query))
+}
+
 fn main() -> Result<()> {
+    dtek_parse::init_logging("warn");
     let cli = Cli::parse();
+    let mut parser = DTEKParser::new()?;
 
     match cli.command {
         Commands::ListGroups => {
-            let mut parser = DTEKParser::new()?;
-            println!("🔍 Отримання списку груп...\n");
             let groups = parser.list_groups()?;
-
-            println!("Доступні групи відключень ({}):", groups.len());
+            println!("Доступні черги ({}):", groups.len());
             for group in groups {
-                println!("  • {}", group);
+                println!("  • {} ({})", group, groups::short_label(&group));
             }
         }
 
-        Commands::Group { group, outages_only } => {
-            let mut parser = DTEKParser::new()?;
-            println!("🔍 Отримання графіка для групи: {}\n", group);
-            let data = parser.get_group_schedule(&group)?;
-            print_schedule(&data, outages_only);
+        Commands::Group {
+            group,
+            outages_only,
+        } => {
+            let id = groups::normalize_group_input(&group).unwrap_or(group);
+            let data = parser.get_group_schedule(&id)?;
+            if outages_only {
+                for date in data.get_sorted_dates() {
+                    if let Some(text) = data.schedules[date].format_outages_only() {
+                        println!("{}", text);
+                    }
+                }
+            } else {
+                println!(
+                    "{}",
+                    render::render_group_schedule(
+                        &Plain,
+                        &data,
+                        &data.group_name,
+                        &data.update_time,
+                        "0000-00-00"
+                    )
+                );
+            }
         }
 
-        Commands::Address { city, street, house } => {
-            let mut parser = DTEKParser::new()?;
-            println!("🔍 Пошук за адресою: {}, {}, {}\n", city, street, house);
-            let data = parser.get_outage_info(&city, &street, &house)?;
-            print_schedule(&data, false);
+        Commands::Address {
+            city,
+            street,
+            house,
+        } => {
+            let streets_map: std::collections::BTreeMap<String, Vec<String>> = parser
+                .list_cities()?
+                .into_iter()
+                .map(|c| {
+                    let s = parser.list_streets(&c).unwrap_or_default();
+                    (c, s)
+                })
+                .collect();
+            let cat = StreetCatalog::new(&streets_map, String::new());
+            let ci = resolve_city(&cat, &city)?;
+            let street_name = if cat.city_without_streets(ci) || street.is_empty() {
+                String::new()
+            } else {
+                let si = cat
+                    .street_index(ci, &street)
+                    .or_else(|| cat.search_streets(ci, &street, 1).first().copied())
+                    .ok_or_else(|| {
+                        anyhow!("Вулицю '{}' не знайдено в {}", street, cat.cities[ci])
+                    })?;
+                cat.streets[ci][si].clone()
+            };
+            let city_name = cat.cities[ci].clone();
+            let houses = parser.get_street_houses(&city_name, &street_name)?;
+            match house {
+                None => {
+                    println!(
+                        "{}, {} — будинків: {}",
+                        city_name,
+                        street_name,
+                        houses.houses.len()
+                    );
+                    for h in houses.sorted_houses() {
+                        println!(
+                            "  {} → {}",
+                            h,
+                            render::groups_label(&houses.houses[h].groups)
+                        );
+                    }
+                }
+                Some(h) => {
+                    let key_name = houses
+                        .find_house(&h)
+                        .ok_or_else(|| anyhow!("Будинок '{}' не знайдено", h))?
+                        .clone();
+                    let key = AddressKey::new(&city_name, &street_name, &key_name);
+                    let info = &houses.houses[&key_name];
+                    println!(
+                        "{}",
+                        render::render_house(&Plain, &key, info, &houses.update_timestamp, None)
+                    );
+                    for g in &info.groups {
+                        if let Ok(data) = parser.get_group_schedule(g) {
+                            println!(
+                                "{}",
+                                render::render_group_schedule(
+                                    &Plain,
+                                    &data,
+                                    &data.group_name,
+                                    &data.update_time,
+                                    "0000-00-00"
+                                )
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         Commands::AllGroups => {
-            let mut parser = DTEKParser::new()?;
-            println!("🔍 Отримання графіків для ВСІХ груп...\n");
-
-            let all_schedules = parser.get_all_schedules()?;
-
-            println!("╔══════════════════════════════════════════════════════════════════╗");
-            println!("║  📊 ОТРИМАНО ГРАФІКИ ДЛЯ {} ГРУП                              ║", all_schedules.len());
-            println!("╚══════════════════════════════════════════════════════════════════╝\n");
-
-            let mut groups: Vec<_> = all_schedules.keys().collect();
-            groups.sort();
-
-            for group in groups {
-                if let Some(data) = all_schedules.get(group) {
-                    println!("• {} ({} днів, оновлено: {})",
-                        group, data.schedules.len(), data.update_time);
-                }
+            let all = parser.get_all_schedules()?;
+            let mut ids: Vec<String> = all.keys().cloned().collect();
+            groups::sort_groups(&mut ids);
+            println!("Отримано графіки для {} черг одним запитом:", ids.len());
+            for g in ids {
+                let data = &all[&g];
+                println!(
+                    "• {} ({} днів, оновлено: {})",
+                    data.group_name,
+                    data.schedules.len(),
+                    data.update_time
+                );
             }
-
-            println!("\n💡 1 HTTP запит замість {} запитів!", all_schedules.len());
         }
 
         Commands::ListCities { filter } => {
-            let mut parser = DTEKParser::new()?;
             let cities = parser.list_cities()?;
-
-            let filtered: Vec<_> = if let Some(f) = &filter {
-                cities.iter().filter(|c| c.to_lowercase().contains(&f.to_lowercase())).collect()
-            } else {
-                cities.iter().collect()
+            let filtered: Vec<_> = match &filter {
+                Some(f) => cities
+                    .iter()
+                    .filter(|c| c.to_lowercase().contains(&f.to_lowercase()))
+                    .collect(),
+                None => cities.iter().collect(),
             };
-
-            println!("Доступні міста ({}):", filtered.len());
+            println!("Населені пункти ({}):", filtered.len());
             for city in filtered {
                 println!("  • {}", city);
             }
         }
 
         Commands::ListStreets { city, filter } => {
-            let mut parser = DTEKParser::new()?;
-            let streets = parser.list_streets(&city)?;
-
-            let filtered: Vec<_> = if let Some(f) = &filter {
-                streets.iter().filter(|s| s.to_lowercase().contains(&f.to_lowercase())).collect()
-            } else {
-                streets.iter().collect()
+            let cities = parser.list_cities()?;
+            let name = cities
+                .iter()
+                .find(|c| **c == city)
+                .cloned()
+                .or_else(|| {
+                    let map = cities.iter().map(|c| (c.clone(), vec![])).collect();
+                    let cat = StreetCatalog::new(&map, String::new());
+                    cat.search_cities(&city, 1)
+                        .first()
+                        .map(|&i| cat.cities[i].clone())
+                })
+                .ok_or_else(|| anyhow!("Населений пункт '{}' не знайдено", city))?;
+            let streets = parser.list_streets(&name)?;
+            let filtered: Vec<_> = match &filter {
+                Some(f) => streets
+                    .iter()
+                    .filter(|s| s.to_lowercase().contains(&f.to_lowercase()))
+                    .collect(),
+                None => streets.iter().collect(),
             };
-
-            println!("Вулиці в {} ({}):", city, filtered.len());
+            println!("Вулиці в {} ({}):", name, filtered.len());
             for street in filtered {
                 println!("  • {}", street);
             }
         }
 
-        Commands::TestBypass => {
-            test_bypass_methods()?;
-        }
+        Commands::TestBypass => test_bypass_methods()?,
     }
 
     Ok(())

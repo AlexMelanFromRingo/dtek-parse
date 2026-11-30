@@ -86,16 +86,22 @@ pub struct ScheduleData {
 | `get_sorted_dates()` | All dates in ascending order |
 | `format_full()` | Full plain-text schedule |
 | `format_telegram()` | Telegram-formatted schedule (merged ranges) |
-| `has_changes_from(other)` | `true` if any hour status differs — used for change detection |
+| `changed_days(previous, today)` | Days from `today` on that are new or changed (past days ignored) |
+| `has_changes_from(other)` | `!changed_days(other, today).is_empty()` |
 
-## Constants
+## Groups
 
-```rust
-pub const GROUPS: &[&str] = &[
-    "GPV1.1", "GPV1.2",
-    "GPV2.1", "GPV2.2",
-    // …up to GPV6.2
-];
-```
+There is no fixed list of groups: DTEK changes the split from time to time
+(v0.2 assumed 12 groups `GPV1.1`…`GPV6.2`, now there are `GPV1.1`…`GPV18.1`).
+Use the live list from `DTEKParser::list_groups()` / the store, and the helpers in
+`dtek_parse::groups` (`sort_groups`, `short_label`, `display_name`,
+`normalize_group_input`).
 
-These are the 12 default group identifiers. The actual live list is fetched dynamically via `DTEKParser::list_groups()` or `get_all_schedules()`.
+## Address types (`dtek_parse::address`)
+
+| Type | Description |
+|------|-------------|
+| `HouseInfo` | Groups of a house + emergency outage info (`sub_type`, `start_date`, `end_date`, …); `fingerprint()` / `changes_from()` ignore the update timestamp |
+| `StreetHouses` | `getHomeNum` answer: houses of one street, `update_timestamp`, `find_house("29а")` |
+| `StreetCatalog` | Settlements → streets with fuzzy `search_cities` / `search_streets` |
+| `AddressKey` | `city`, `street`, `house` |
