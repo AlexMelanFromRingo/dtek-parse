@@ -51,6 +51,56 @@ fn real_page() {
             .collect::<Vec<_>>()
     );
     assert_eq!(cat.streets[ci[0]][si[0]], "вул. Конотопська");
+    let dnipro = ci[0];
+    for q in [
+        "Сонячна Набережна",
+        "Сонячна",
+        "Набережна Перемоги",
+        "Січеславська набережна",
+        "Конотопська",
+        "просп Яворницького",
+        "Яворницького",
+    ] {
+        let confident = cat
+            .confident_street(dnipro, q)
+            .map(|i| cat.streets[dnipro][i].as_str());
+        let top: Vec<&str> = cat
+            .search_streets(dnipro, q, 3)
+            .iter()
+            .map(|&i| cat.streets[dnipro][i].as_str())
+            .collect();
+        println!("{q:>24} -> confident {:?}, top {:?}", confident, top);
+    }
+    assert_eq!(
+        cat.confident_street(dnipro, "Сонячна Набережна")
+            .map(|i| cat.streets[dnipro][i].as_str()),
+        Some("вул. Сонячна набережна")
+    );
+    assert_eq!(
+        cat.confident_street(dnipro, "Сонячна")
+            .map(|i| cat.streets[dnipro][i].as_str()),
+        Some("вул. Сонячна")
+    );
+    for q in [
+        "Дніпро",
+        "Кам'янське",
+        "Павлоград",
+        "Новомосковськ",
+        "Іванівка",
+    ] {
+        println!(
+            "{q:>24} -> confident {:?}, top {:?}",
+            cat.confident_city(q).map(|i| &cat.cities[i]),
+            cat.search_cities(q, 3)
+                .iter()
+                .map(|&i| &cat.cities[i])
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        cat.confident_city("Дніпро").map(|i| cat.cities[i].as_str()),
+        Some("м. Дніпро")
+    );
     let si = cat.search_streets(ci[0], "Яворницького", 5);
     println!(
         "streets: {:?}",

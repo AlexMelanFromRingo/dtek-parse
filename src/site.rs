@@ -1,9 +1,14 @@
 //! DTEK website client.
 //!
-//! The site is protected by Incapsula. Plain `curl` with its default user agent passes,
-//! while HTTP clients pretending to be a browser (UA/TLS fingerprint mismatch) get a
-//! ~200 byte challenge page. All requests therefore go through the `curl` binary
-//! (or curl-impersonate when installed), sharing one cookie jar per [`DtekSession`].
+//! The site is protected by Imperva (Incapsula). Since December 2026 it classifies
+//! clients by their TLS/HTTP2 fingerprint: plain `curl` gets `403`, a client with a
+//! Chrome fingerprint passes (first request: a small challenge + `incap_ses` cookie,
+//! then the real page). All requests therefore go through curl-impersonate when it is
+//! available (see [`detect_curl`]), sharing one cookie jar per [`DtekSession`].
+//!
+//! When the page cannot be loaded the session backs off exponentially (see
+//! [`Backoff`]): until the pause ends every call fails fast with [`SiteUnavailable`]
+//! without touching the network, so a blocked or down site is not hammered.
 //!
 //! Everything here is blocking; async callers should use `tokio::task::spawn_blocking`.
 
@@ -14,7 +19,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -27,8 +32,8 @@ pub const SHUTDOWNS_PATH: &str = "/ua/shutdowns";
 
 /// Minimum valid HTML size (Incapsula blocks return ~200-900 bytes)
 const MIN_VALID_SIZE: usize = 10_000;
-/// Page fetch attempts
-const MAX_PAGE_ATTEMPTS: usize = 8;
+/// Page fetch attempts per load (the challenge flow needs two)
+const MAX_PAGE_ATTEMPTS: usize = 4;
 /// curl timeout per request (seconds)
 const CURL_TIMEOUT_SECS: &str = "40";
 /// Re-establish the session after this long even if it still works
@@ -166,26 +171,157 @@ pub fn parse_page(html: &str) -> Result<PageData> {
     })
 }
 
-/// Detect which curl variant is available
-fn detect_curl() -> (&'static str, &'static str) {
-    let variants = [
-        (
-            "/usr/local/bin/curl_chrome116",
-            "curl-impersonate (Chrome 116)",
-        ),
-        (
-            "/usr/local/bin/curl_chrome120",
-            "curl-impersonate (Chrome 120)",
-        ),
-        ("/usr/bin/curl-impersonate-chrome", "curl-impersonate"),
-    ];
-    for (path, name) in variants {
-        if std::path::Path::new(path).exists() {
-            return (path, name);
+/// The curl binary used for all requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurlBinary {
+    /// Path (or bare name resolved via `PATH`)
+    pub path: PathBuf,
+    /// Human readable description for logs / diagnostics
+    pub description: String,
+    /// Whether it sends a browser TLS/HTTP2 fingerprint
+    pub impersonate: bool,
+}
+
+/// Newest `curl_chrome<N>` wrapper (from curl-impersonate) in `dirs`.
+/// Platform variants such as `curl_chrome131_android` are ignored.
+pub fn find_impersonate_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let mut best: Option<(u32, PathBuf)> = None;
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(version) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("curl_chrome"))
+                .and_then(|v| v.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(v, _)| version > *v) {
+                best = Some((version, entry.path()));
+            }
         }
     }
-    ("curl", "standard curl")
+    best.map(|(_, p)| p)
 }
+
+/// Pick the curl binary: `DTEK_CURL`, else the newest curl-impersonate Chrome wrapper
+/// in `./curl-impersonate` (next to the executable or in the working directory),
+/// `/usr/local/bin`, `/usr/bin`, `/opt/curl-impersonate`; else plain `curl`
+/// (which the site currently blocks).
+pub fn detect_curl() -> CurlBinary {
+    static DETECTED: std::sync::OnceLock<CurlBinary> = std::sync::OnceLock::new();
+    DETECTED
+        .get_or_init(|| {
+            if let Some(custom) = std::env::var_os("DTEK_CURL").filter(|v| !v.is_empty()) {
+                let path = PathBuf::from(custom);
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                return CurlBinary {
+                    impersonate: name.contains("chrome") || name.contains("impersonate"),
+                    description: format!("DTEK_CURL={}", path.display()),
+                    path,
+                };
+            }
+            let mut dirs = Vec::new();
+            if let Some(exe_dir) = std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(Path::to_path_buf))
+            {
+                dirs.push(exe_dir.join("curl-impersonate"));
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                dirs.push(cwd.join("curl-impersonate"));
+            }
+            for d in ["/usr/local/bin", "/usr/bin", "/opt/curl-impersonate"] {
+                dirs.push(PathBuf::from(d));
+            }
+            if let Some(path) = find_impersonate_in(&dirs) {
+                return CurlBinary {
+                    description: format!("curl-impersonate ({})", path.display()),
+                    path,
+                    impersonate: true,
+                };
+            }
+            let legacy = PathBuf::from("/usr/bin/curl-impersonate-chrome");
+            if legacy.exists() {
+                return CurlBinary {
+                    description: "curl-impersonate (legacy)".into(),
+                    path: legacy,
+                    impersonate: true,
+                };
+            }
+            warn!(
+                "curl-impersonate not found: plain curl is blocked by the DTEK site (set DTEK_CURL)"
+            );
+            CurlBinary {
+                path: PathBuf::from("curl"),
+                description: "standard curl".into(),
+                impersonate: false,
+            }
+        })
+        .clone()
+}
+
+/// Exponential pause after failed page loads: 2, 4, 8, … minutes, capped.
+#[derive(Debug, Clone, Default)]
+pub struct Backoff {
+    failures: u32,
+    until: Option<Instant>,
+}
+
+impl Backoff {
+    /// First pause
+    pub const BASE: Duration = Duration::from_secs(2 * 60);
+    /// Longest pause
+    pub const MAX: Duration = Duration::from_secs(60 * 60);
+
+    /// Register a failed load at `now`; returns the pause before the next try.
+    pub fn record_failure(&mut self, now: Instant) -> Duration {
+        self.failures = self.failures.saturating_add(1);
+        let factor = 1u32 << (self.failures - 1).min(10);
+        let delay = Self::BASE.saturating_mul(factor).min(Self::MAX);
+        self.until = Some(now + delay);
+        delay
+    }
+
+    /// A successful load resets the pause.
+    pub fn record_success(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Remaining pause at `now`, if any.
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.until
+            .and_then(|t| t.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
+    }
+
+    /// Consecutive failures so far.
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+}
+
+/// Returned while the session pauses after failed page loads (no request was made).
+#[derive(Debug)]
+pub struct SiteUnavailable {
+    /// Time left until the next attempt
+    pub retry_in: Duration,
+}
+
+impl std::fmt::Display for SiteUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "сайт ДТЕК зараз недоступний (блокування або технічні роботи), наступна спроба через {} хв",
+            self.retry_in.as_secs().div_ceil(60).max(1)
+        )
+    }
+}
+
+impl std::error::Error for SiteUnavailable {}
 
 /// Error returned when an AJAX answer is not JSON (blocked / session expired).
 #[derive(Debug)]
@@ -205,7 +341,8 @@ pub struct DtekSession {
     csrf_token: Option<String>,
     ajax_url: String,
     established_at: Option<Instant>,
-    curl: &'static str,
+    curl: CurlBinary,
+    backoff: Backoff,
 }
 
 impl Default for DtekSession {
@@ -230,8 +367,21 @@ impl DtekSession {
             csrf_token: None,
             ajax_url: "/ua/ajax".to_string(),
             established_at: None,
-            curl: detect_curl().0,
+            curl: detect_curl(),
+            backoff: Backoff::default(),
         }
+    }
+
+    /// The curl binary this session uses.
+    pub fn curl(&self) -> &CurlBinary {
+        &self.curl
+    }
+
+    /// Unix time until which the session pauses after failed loads (None = available).
+    pub fn unavailable_until(&self) -> Option<i64> {
+        self.backoff
+            .remaining(Instant::now())
+            .map(|d| Utc::now().timestamp() + d.as_secs() as i64)
     }
 
     /// Whether AJAX calls can be made without loading the page first.
@@ -254,7 +404,7 @@ impl DtekSession {
 
     fn fetch_html_curl(&mut self) -> Result<String> {
         let url = format!("{}{}", BASE_URL, SHUTDOWNS_PATH);
-        info!("Fetching DTEK page via {}", detect_curl().1);
+        info!("Fetching DTEK page via {}", self.curl.description);
 
         for attempt in 0..MAX_PAGE_ATTEMPTS {
             if attempt > 0 {
@@ -269,7 +419,7 @@ impl DtekSession {
 
             if !self.cookie_jar.exists() {
                 // Warmup request to obtain Incapsula cookies
-                let _ = Command::new(self.curl)
+                let _ = Command::new(&self.curl.path)
                     .args(["-s", "-I", "-L", "--max-time", CURL_TIMEOUT_SECS])
                     .arg(&url)
                     .args(["-c", self.jar()])
@@ -277,7 +427,7 @@ impl DtekSession {
                 std::thread::sleep(Duration::from_secs(2));
             }
 
-            let output = Command::new(self.curl)
+            let output = Command::new(&self.curl.path)
                 .args(["-s", "-L", "--compressed", "--max-time", CURL_TIMEOUT_SECS])
                 .arg(&url)
                 .args(["-b", self.jar(), "-c", self.jar()])
@@ -358,13 +508,37 @@ impl DtekSession {
     }
 
     /// Load the shutdowns page (refreshes cookies and the CSRF token).
+    /// Fails fast with [`SiteUnavailable`] while pausing after earlier failures.
     pub fn load_page(&mut self) -> Result<PageData> {
-        let html = self.fetch_html()?;
-        let page = parse_page(&html)?;
-        self.csrf_token = page.csrf_token.clone();
-        self.ajax_url = page.ajax_url.clone();
-        self.established_at = Some(Instant::now());
-        Ok(page)
+        if let Some(retry_in) = self.backoff.remaining(Instant::now()) {
+            return Err(SiteUnavailable { retry_in }.into());
+        }
+        match self.fetch_html().and_then(|html| parse_page(&html)) {
+            Ok(page) => {
+                if self.backoff.failures() > 0 {
+                    info!(
+                        "DTEK site reachable again after {} failed loads",
+                        self.backoff.failures()
+                    );
+                }
+                self.backoff.record_success();
+                self.csrf_token = page.csrf_token.clone();
+                self.ajax_url = page.ajax_url.clone();
+                self.established_at = Some(Instant::now());
+                Ok(page)
+            }
+            Err(e) => {
+                self.reset_cookies();
+                let pause = self.backoff.record_failure(Instant::now());
+                warn!(
+                    "DTEK page load failed ({}); pausing all requests for {} min (failure #{})",
+                    e,
+                    pause.as_secs() / 60,
+                    self.backoff.failures()
+                );
+                Err(e)
+            }
+        }
     }
 
     /// Raw AJAX POST. Fails with [`SessionExpired`] when the answer is not JSON.
@@ -379,7 +553,7 @@ impl DtekSession {
             format!("{}{}", BASE_URL, self.ajax_url)
         };
 
-        let mut cmd = Command::new(self.curl);
+        let mut cmd = Command::new(&self.curl.path);
         cmd.args([
             "-s",
             "--compressed",
@@ -638,6 +812,55 @@ DisconSchedule.fact = {"data":{"1795989600":{"GPV1.1":{"1":"yes","2":"no","3":"f
         let snap = fact_to_schedules(&fact, &BTreeMap::new());
         assert!(snap.schedules.is_empty());
         assert_eq!(snap.fact_update, "x");
+    }
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        let t0 = Instant::now();
+        let mut b = Backoff::default();
+        assert!(b.remaining(t0).is_none());
+        let delays: Vec<u64> = (0..8)
+            .map(|_| b.record_failure(t0).as_secs() / 60)
+            .collect();
+        assert_eq!(delays, vec![2, 4, 8, 16, 32, 60, 60, 60]);
+        assert!(b.remaining(t0).is_some());
+        assert!(b.remaining(t0 + Backoff::MAX).is_none());
+        b.record_success();
+        assert_eq!(b.failures(), 0);
+        assert_eq!(b.record_failure(t0), Backoff::BASE);
+    }
+
+    #[test]
+    fn paused_session_makes_no_requests() {
+        let mut s = DtekSession::new();
+        s.backoff.record_failure(Instant::now());
+        let err = s.load_page().unwrap_err();
+        assert!(err.downcast_ref::<SiteUnavailable>().is_some());
+        let err = s.get_home_num("м. Дніпро", "вул. Конотопська").unwrap_err();
+        assert!(err.downcast_ref::<SiteUnavailable>().is_some());
+        assert!(s.unavailable_until().is_some());
+        assert!(err.to_string().contains("наступна спроба через 2 хв"));
+    }
+
+    #[test]
+    fn picks_newest_chrome_wrapper() {
+        let dir = std::env::temp_dir().join(format!("dtek_ci_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [
+            "curl_chrome116",
+            "curl_chrome154",
+            "curl_chrome131_android",
+            "curl_chrome99",
+            "curl_firefox160",
+            "curl-impersonate",
+        ] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        let found = find_impersonate_in(&[PathBuf::from("/nonexistent"), dir.clone()]).unwrap();
+        assert_eq!(found.file_name().unwrap(), "curl_chrome154");
+        assert!(find_impersonate_in(&[PathBuf::from("/nonexistent")]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

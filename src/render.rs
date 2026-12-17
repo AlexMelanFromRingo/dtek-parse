@@ -281,6 +281,60 @@ pub fn render_stale_group<M: Markup>(
     )
 }
 
+/// Schedules older than this get a staleness warning.
+pub const STALE_SCHEDULE_SECS: i64 = 60 * 60;
+/// Address info older than this gets a staleness warning.
+pub const STALE_ADDRESS_SECS: i64 = 30 * 60;
+
+/// "31 год 5 хв" / "45 хв"
+pub fn format_age(secs: i64) -> String {
+    let minutes = (secs.max(0) / 60) as u32;
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{} хв", m.max(1)),
+        (h, 0) => format!("{} год", h),
+        (h, m) => format!("{} год {} хв", h, m),
+    }
+}
+
+/// Warning for schedules last confirmed at `checked_at` (unix); `None` when fresh.
+/// `retry_at` is the producer's next attempt while the site is unavailable.
+pub fn staleness_note<M: Markup>(
+    m: &M,
+    checked_at: i64,
+    now: i64,
+    retry_at: Option<i64>,
+) -> Option<String> {
+    if checked_at <= 0 || now - checked_at <= STALE_SCHEDULE_SECS {
+        return None;
+    }
+    let age = format_age(now - checked_at);
+    let text = match retry_at {
+        Some(at) => format!(
+            "⚠️ Дані ДТЕК не оновлювались {}: сайт зараз недоступний, наступна спроба о {}. Показую останні збережені дані.",
+            age,
+            crate::model::kyiv_format(
+                chrono::DateTime::from_timestamp(at, 0).unwrap_or_default(),
+                "%H:%M"
+            )
+        ),
+        None => format!(
+            "⚠️ Дані ДТЕК не оновлювались {}. Показую останні збережені дані.",
+            age
+        ),
+    };
+    Some(m.esc(&text))
+}
+
+/// Warning for address info fetched at `fetched_at` (unix); `None` when fresh.
+pub fn address_staleness_note<M: Markup>(m: &M, fetched_at: i64, now: i64) -> Option<String> {
+    (fetched_at > 0 && now - fetched_at > STALE_ADDRESS_SECS).then(|| {
+        m.esc(&format!(
+            "⚠️ Інформацію за адресою отримано {} тому: свіжіших даних від ДТЕК зараз немає.",
+            format_age(now - fetched_at)
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +361,27 @@ mod tests {
         assert!(text.contains("&lt;роботи&gt;"));
         assert!(text.contains("до 11:30 30.11.2026"));
         assert!(text.contains("Дата оновлення інформації – 11:17 30.11.2026"));
+    }
+
+    #[test]
+    fn staleness_notes() {
+        let now = 1_797_526_800;
+        assert_eq!(staleness_note(&Plain, now - 30 * 60, now, None), None);
+        assert_eq!(staleness_note(&Plain, 0, now, None), None);
+        let t = staleness_note(&Plain, now - (31 * 3600 + 5 * 60), now, None).unwrap();
+        assert!(t.contains("не оновлювались 31 год 5 хв"), "{t}");
+        let t = staleness_note(&Plain, now - 2 * 3600, now, Some(now + 600)).unwrap();
+        assert!(
+            t.contains("сайт зараз недоступний, наступна спроба о "),
+            "{t}"
+        );
+        assert_eq!(address_staleness_note(&Plain, now - 600, now), None);
+        assert!(
+            address_staleness_note(&Plain, now - 3 * 3600, now)
+                .unwrap()
+                .contains("3 год тому")
+        );
+        assert_eq!(format_age(20), "1 хв");
     }
 
     #[test]

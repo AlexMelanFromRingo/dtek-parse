@@ -337,105 +337,151 @@ pub fn normalize_search(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Type prefixes that carry no meaning for search.
-const PREFIX_TOKENS: &[&str] = &[
-    "м",
-    "с",
-    "смт",
-    "сще",
-    "с-ще",
-    "селище",
-    "село",
-    "місто",
-    "мисто",
-    "вул",
-    "вулиця",
-    "вулиця",
-    "просп",
-    "проспект",
-    "пр",
-    "пров",
-    "провулок",
-    "пл",
-    "площа",
-    "бул",
-    "бульв",
-    "бульвар",
-    "б-р",
-    "р",
-    "туп",
-    "тупик",
-    "узвиз",
-    "наб",
-    "набережна",
-    "шосе",
-    "ж",
-    "жм",
-    "мкр",
-    "мкрн",
-    "кв",
-    "квл",
-    "произд",
-    "проїзд",
-    "майдан",
-    "дорога",
-    "линия",
-    "лин",
-    "ст",
-    "станция",
-    "сел",
-    "хут",
-    "хутир",
+/// Canonical form of a street / settlement type word (normalized input), e.g.
+/// `проспект` → `просп`, `набережна` → `наб`, `місто` → `м`.
+fn type_word(t: &str) -> Option<&'static str> {
+    Some(match t {
+        "м" | "мисто" => "м",
+        "с" | "c" | "село" => "с",
+        "смт" => "смт",
+        "сще" | "ще" | "сщ" | "сел" | "селище" => "сел",
+        "рада" => "рада",
+        "тг" => "тг",
+        "вул" | "вулиця" | "вулица" | "ул" | "улица" => "вул",
+        "просп" | "проспект" | "пр" | "прт" => "просп",
+        "пров" | "провулок" | "пер" | "переулок" => "пров",
+        "пл" | "площа" | "площадь" => "пл",
+        "бул" | "бульв" | "бульвар" | "б" | "р" => "бул",
+        "наб" | "набережна" | "набережная" => "наб",
+        "туп" | "тупик" => "туп",
+        "узв" | "узвиз" | "узвоз" => "узв",
+        "шосе" | "шоссе" => "шосе",
+        "произд" | "проезд" => "произд",
+        "майдан" => "майдан",
+        "мкр" | "мкрн" | "микрорайон" | "ж" | "жм" | "масив" | "массив" => {
+            "мкр"
+        }
+        "кв" | "квл" | "квартал" => "кв",
+        "лин" | "линия" => "лин",
+        "дор" | "дорога" => "дор",
+        "хут" | "хутир" | "хутор" => "хут",
+        "ст" | "станция" => "ст",
+        _ => return None,
+    })
+}
+
+/// Full type words, to recognise a partially typed one ("набереж" → `наб`).
+const TYPE_WORDS_FULL: &[(&str, &str)] = &[
+    ("вулиця", "вул"),
+    ("проспект", "просп"),
+    ("провулок", "пров"),
+    ("площа", "пл"),
+    ("бульвар", "бул"),
+    ("набережна", "наб"),
+    ("микрорайон", "мкр"),
+    ("селище", "сел"),
 ];
 
-fn meaningful_tokens(s: &str) -> Vec<String> {
-    let norm = normalize_search(s);
-    let tokens: Vec<String> = norm
+fn is_type(t: &str) -> bool {
+    type_word(t).is_some_and(|c| c == t)
+}
+
+/// Normalized tokens with type words in canonical form.
+fn canon_tokens(s: &str) -> Vec<String> {
+    normalize_search(s)
         .split(' ')
         .filter(|t| !t.is_empty())
-        .map(|t| t.to_string())
-        .collect();
-    let filtered: Vec<String> = tokens
-        .iter()
-        .filter(|t| !PREFIX_TOKENS.contains(&t.as_str()))
-        .cloned()
-        .collect();
-    if filtered.is_empty() {
-        tokens
-    } else {
-        filtered
+        .map(|t| {
+            type_word(t)
+                .map(str::to_string)
+                .unwrap_or_else(|| t.to_string())
+        })
+        .collect()
+}
+
+/// Query tokens: like [`canon_tokens`], plus a partially typed type word
+/// (4+ letters, unambiguous) becomes its canonical form.
+fn canon_query(s: &str) -> Vec<String> {
+    canon_tokens(s)
+        .into_iter()
+        .map(|t| {
+            if is_type(&t) || t.chars().count() < 4 {
+                return t;
+            }
+            let mut hits = TYPE_WORDS_FULL
+                .iter()
+                .filter(|(full, _)| full.starts_with(t.as_str()));
+            match (hits.next(), hits.next()) {
+                (Some((_, canon)), None) => canon.to_string(),
+                _ => t,
+            }
+        })
+        .collect()
+}
+
+/// How well a candidate name matches a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatchInfo {
+    /// Higher is better
+    pub score: i64,
+    /// Every query word matched a whole word of the name, and every word of the
+    /// name (except its leading type, like `вул.` or `м.`) was matched
+    pub exact: bool,
+}
+
+/// Compare `query` with a city / street name. `None` = no match.
+///
+/// Type words (`вул`, `просп`, `наб`, …) are optional only at the start of the name:
+/// in "вул. Сонячна набережна" the word "набережна" is part of the name and must match,
+/// so "Сонячна набережна" and "Сонячна" find different streets.
+pub fn match_info(query: &str, candidate: &str) -> Option<MatchInfo> {
+    let q = canon_query(query);
+    let c = canon_tokens(candidate);
+    if q.is_empty() || c.is_empty() {
+        return None;
     }
+    // Leading type words of the name are optional (keep at least one word required).
+    let lead = c.iter().take_while(|t| is_type(t)).count().min(c.len() - 1);
+    let joined = c.join(" ");
+    let mut used = vec![false; c.len()];
+    let mut score: i64 = 0;
+    let mut all_exact = true;
+    let mut matched_any = false;
+    for qt in &q {
+        if let Some(i) = (0..c.len()).find(|&i| !used[i] && c[i] == *qt) {
+            used[i] = true;
+            score += 100;
+            matched_any = true;
+            continue;
+        }
+        all_exact = false;
+        if let Some(i) = (0..c.len()).find(|&i| !used[i] && c[i].starts_with(qt.as_str())) {
+            used[i] = true;
+            score += 60;
+            matched_any = true;
+        } else if joined.contains(qt.as_str()) {
+            score += 20;
+            matched_any = true;
+        } else if !is_type(qt) {
+            // a meaningful word the name does not contain
+            return None;
+        }
+    }
+    if !matched_any {
+        return None;
+    }
+    let missing = (lead..c.len()).filter(|&i| !used[i]).count() as i64;
+    score -= missing * 15;
+    let exact = all_exact && missing == 0;
+    if exact {
+        score += 500;
+    }
+    Some(MatchInfo { score, exact })
 }
 
 /// Score how well `candidate` matches `query` (higher is better, None = no match).
 pub fn match_score(query: &str, candidate: &str) -> Option<i64> {
-    let q = meaningful_tokens(query);
-    if q.is_empty() {
-        return None;
-    }
-    let c_tokens = meaningful_tokens(candidate);
-    let c_joined = c_tokens.join(" ");
-    let mut score: i64 = 0;
-    for qt in &q {
-        if c_tokens.iter().any(|ct| ct == qt) {
-            score += 100;
-        } else if c_tokens.iter().any(|ct| ct.starts_with(qt.as_str())) {
-            score += 60;
-        } else if c_joined.contains(qt.as_str()) {
-            score += 20;
-        } else {
-            return None;
-        }
-    }
-    let q_joined = q.join(" ");
-    if c_joined == q_joined {
-        score += 500;
-    } else if c_joined.starts_with(&q_joined) {
-        score += 150;
-    }
-    // Prefer shorter names (fewer extra words)
-    score -= (c_tokens.len() as i64 - q.len() as i64).max(0) * 5;
-    Some(score)
+    match_info(query, candidate).map(|m| m.score)
 }
 
 /// Settlement type weight: cities first, then towns, then villages.
@@ -513,37 +559,93 @@ impl StreetCatalog {
             .is_some_and(|s| s.is_empty() || (s.len() == 1 && s[0].is_empty()))
     }
 
-    /// Fuzzy city search -> city indices, best first.
-    pub fn search_cities(&self, query: &str, limit: usize) -> Vec<usize> {
-        let mut scored: Vec<(i64, usize)> = self
+    fn scored_cities(&self, query: &str) -> Vec<(i64, bool, usize)> {
+        let mut scored: Vec<(i64, bool, usize)> = self
             .cities
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| match_score(query, c).map(|s| (s + settlement_weight(c), i)))
+            .filter_map(|(i, c)| {
+                match_info(query, c).map(|m| (m.score + settlement_weight(c), m.exact, i))
+            })
             .collect();
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
-                .then_with(|| self.cities[a.1].cmp(&self.cities[b.1]))
+                .then_with(|| self.cities[a.2].cmp(&self.cities[b.2]))
         });
-        scored.into_iter().take(limit).map(|(_, i)| i).collect()
+        scored
     }
 
-    /// Fuzzy street search within a city -> street indices, best first.
-    pub fn search_streets(&self, ci: usize, query: &str, limit: usize) -> Vec<usize> {
+    fn scored_streets(&self, ci: usize, query: &str) -> Vec<(i64, bool, usize)> {
         let Some(streets) = self.streets.get(ci) else {
             return vec![];
         };
-        let mut scored: Vec<(i64, usize)> = streets
+        let mut scored: Vec<(i64, bool, usize)> = streets
             .iter()
             .enumerate()
             .filter_map(|(i, s)| {
                 // corner addresses ("ріг ...") are rarely what users want; rank them lower
                 let penalty = if s.starts_with("ріг ") { 30 } else { 0 };
-                match_score(query, s).map(|sc| (sc - penalty, i))
+                match_info(query, s).map(|m| (m.score - penalty, m.exact, i))
             })
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| streets[a.1].cmp(&streets[b.1])));
-        scored.into_iter().take(limit).map(|(_, i)| i).collect()
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| streets[a.2].cmp(&streets[b.2])));
+        scored
+    }
+
+    /// The only candidate that matches exactly, if there is exactly one.
+    fn single_exact(scored: &[(i64, bool, usize)]) -> Option<usize> {
+        let mut exact = scored.iter().filter(|(_, e, _)| *e);
+        match (exact.next(), exact.next()) {
+            (Some(&(_, _, i)), None) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// The exact single match, or else a top result that strictly outranks the rest.
+    fn single_best(scored: &[(i64, bool, usize)]) -> Option<usize> {
+        Self::single_exact(scored).or_else(|| match (scored.first(), scored.get(1)) {
+            (Some(&(_, _, i)), None) => Some(i),
+            (Some(&(a, _, i)), Some(&(b, _, _))) if a > b => Some(i),
+            _ => None,
+        })
+    }
+
+    /// Settlement for a one-line address: [`Self::confident_city`] or a clear leader.
+    pub fn best_city(&self, query: &str) -> Option<usize> {
+        Self::single_best(&self.scored_cities(query))
+    }
+
+    /// Street for a one-line address: [`Self::confident_street`] or a clear leader.
+    pub fn best_street(&self, ci: usize, query: &str) -> Option<usize> {
+        Self::single_best(&self.scored_streets(ci, query))
+    }
+
+    /// Fuzzy city search -> city indices, best first.
+    pub fn search_cities(&self, query: &str, limit: usize) -> Vec<usize> {
+        self.scored_cities(query)
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, i)| i)
+            .collect()
+    }
+
+    /// The settlement the query unambiguously names (exactly one full match).
+    pub fn confident_city(&self, query: &str) -> Option<usize> {
+        Self::single_exact(&self.scored_cities(query))
+    }
+
+    /// Fuzzy street search within a city -> street indices, best first.
+    pub fn search_streets(&self, ci: usize, query: &str, limit: usize) -> Vec<usize> {
+        self.scored_streets(ci, query)
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, i)| i)
+            .collect()
+    }
+
+    /// The street the query unambiguously names within a city (exactly one full match).
+    pub fn confident_street(&self, ci: usize, query: &str) -> Option<usize> {
+        Self::single_exact(&self.scored_streets(ci, query))
     }
 }
 
@@ -711,6 +813,127 @@ mod tests {
         );
         assert!(cat.search_cities("zzz", 5).is_empty());
         assert_eq!(cat.tag(), "abcdef");
+    }
+
+    fn dnipro_catalog() -> StreetCatalog {
+        let streets = [
+            "вул. Сонячна набережна",
+            "пров. Сонячний",
+            "вул. Сонячна",
+            "вул. Набережна",
+            "вул. Набережна Перемоги",
+            "вул. Січеславська Набережна",
+            "ріг вул.Набережна Перемоги/пл. Перемоги",
+            "вул. Конотопська",
+            "пров. Конотопський",
+            "просп. Дмитра Яворницького",
+            "вул. Яворницького",
+            "пров. Яворницького",
+        ];
+        let map = BTreeMap::from([
+            (
+                "м. Дніпро".to_string(),
+                streets.iter().map(|s| s.to_string()).collect(),
+            ),
+            (
+                "с. Дніпровське".to_string(),
+                vec!["вул. Шкільна".to_string()],
+            ),
+            (
+                "с-ще Дніпровське".to_string(),
+                vec!["вул. Миру".to_string()],
+            ),
+            ("с. Дніпрове".to_string(), vec!["вул. Миру".to_string()]),
+        ]);
+        StreetCatalog::new(&map, "abcdef".into())
+    }
+
+    #[test]
+    fn multi_word_streets() {
+        let cat = dnipro_catalog();
+        let ci = cat.city_index("м. Дніпро").unwrap();
+        let name = |si: Option<usize>| si.and_then(|si| cat.street(ci, si)).map(str::to_string);
+        let top = |q: &str| name(cat.search_streets(ci, q, 5).first().copied());
+
+        // the reported case: both words must count, "набережна" is part of the name here
+        for q in [
+            "Сонячна Набережна",
+            "сонячна набережна",
+            "Сонячна наб",
+            "вул Сонячна набережна",
+        ] {
+            assert_eq!(
+                top(q).as_deref(),
+                Some("вул. Сонячна набережна"),
+                "query {q}"
+            );
+            assert_eq!(
+                name(cat.confident_street(ci, q)).as_deref(),
+                Some("вул. Сонячна набережна"),
+                "query {q}"
+            );
+        }
+        assert_eq!(
+            name(cat.confident_street(ci, "Сонячна")).as_deref(),
+            Some("вул. Сонячна")
+        );
+        assert_eq!(
+            name(cat.confident_street(ci, "Набережна Перемоги")).as_deref(),
+            Some("вул. Набережна Перемоги")
+        );
+        assert_eq!(
+            name(cat.confident_street(ci, "Січеславська набережна")).as_deref(),
+            Some("вул. Січеславська Набережна")
+        );
+        assert_eq!(
+            name(cat.confident_street(ci, "Набережна")).as_deref(),
+            Some("вул. Набережна")
+        );
+        assert_eq!(
+            name(cat.confident_street(ci, "вулиця Конотопська")).as_deref(),
+            Some("вул. Конотопська")
+        );
+        // ambiguous: two exact candidates -> the user chooses
+        assert_eq!(cat.confident_street(ci, "Яворницького"), None);
+        assert_eq!(
+            cat.best_street(ci, "Яворницького"),
+            None,
+            "tie: let the user choose"
+        );
+        assert_eq!(
+            name(cat.best_street(ci, "Сонячна набереж")).as_deref(),
+            Some("вул. Сонячна набережна")
+        );
+        assert_eq!(
+            top("проспект Яворницького").as_deref(),
+            Some("просп. Дмитра Яворницького")
+        );
+        // a partially typed word still finds streets
+        assert!(cat.search_streets(ci, "сонячн", 5).len() >= 3);
+        assert!(
+            cat.search_streets(ci, "Сонячна набереж", 5)
+                .first()
+                .is_some_and(|&si| cat.streets[ci][si] == "вул. Сонячна набережна")
+        );
+    }
+
+    #[test]
+    fn confident_city() {
+        let cat = dnipro_catalog();
+        for q in ["Дніпро", "днипро", "м. Дніпро", "місто Дніпро"] {
+            assert_eq!(
+                cat.confident_city(q).map(|i| cat.cities[i].as_str()),
+                Some("м. Дніпро"),
+                "query {q}"
+            );
+        }
+        // "Дніпровське" is both a village and a settlement -> ask
+        assert_eq!(cat.confident_city("Дніпровське"), None);
+        assert_eq!(
+            cat.best_city("Дніпр").map(|i| cat.cities[i].as_str()),
+            Some("м. Дніпро")
+        );
+        assert_eq!(cat.search_cities("Дніпровське", 5).len(), 2);
     }
 
     #[test]

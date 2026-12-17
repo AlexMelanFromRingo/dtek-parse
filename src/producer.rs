@@ -106,6 +106,8 @@ struct Producer {
     street_attempts: HashMap<(String, String), Instant>,
     lease_renewed: Option<Instant>,
     lease_warned: bool,
+    /// Last value written to `site_retry_at` (avoids a write every tick)
+    published_retry_at: Option<i64>,
 }
 
 impl Producer {
@@ -334,30 +336,56 @@ impl Producer {
                 return;
             }
         }
-        if self.network_paused() {
+        if !self.network_paused() {
+            // Interactive requests first
+            self.serve_requests().await;
+
+            if Self::reached(self.next_full) || self.forced_refresh_requested().await {
+                self.full_refresh().await;
+            } else if Self::reached(self.next_check) {
+                self.update_check().await;
+            }
+
+            self.refresh_watched().await;
+        }
+        self.publish_site_state().await;
+    }
+
+    /// Publish until when the site is paused (`site_retry_at`, 0 = available),
+    /// so bots can tell users that data is stale instead of waiting for it.
+    async fn publish_site_state(&mut self) {
+        let until = self
+            .session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unavailable_until()
+            .unwrap_or(0);
+        // Ignore sub-minute jitter of the computed deadline
+        if self
+            .published_retry_at
+            .is_some_and(|p| (p - until).abs() < 60)
+        {
             return;
         }
-
-        // Interactive requests first
-        self.serve_requests().await;
-
-        if Self::reached(self.next_full) || self.forced_refresh_requested().await {
-            self.full_refresh().await;
-        } else if Self::reached(self.next_check) {
-            self.update_check().await;
+        match self
+            .store
+            .set_meta("site_retry_at", &until.to_string())
+            .await
+        {
+            Ok(()) => self.published_retry_at = Some(until),
+            Err(e) => warn!("Failed to publish site state: {}", e),
         }
-
-        self.refresh_watched().await;
     }
 }
 
 /// Run the producer forever. `wake` lets in-process bots skip the poll delay.
 pub async fn run_producer(store: Store, cfg: ProducerConfig, wake: Arc<Notify>) {
     info!(
-        "Producer started (full refresh {}m, update check {}m, address refresh {}m)",
+        "Producer started (full refresh {}m, update check {}m, address refresh {}m) via {}",
         cfg.full_refresh.as_secs() / 60,
         cfg.update_check.as_secs() / 60,
-        cfg.street_refresh.as_secs() / 60
+        cfg.street_refresh.as_secs() / 60,
+        crate::site::detect_curl().description
     );
     let poll = cfg.poll_interval;
     let mut producer = Producer {
@@ -372,6 +400,7 @@ pub async fn run_producer(store: Store, cfg: ProducerConfig, wake: Arc<Notify>) 
         street_attempts: HashMap::new(),
         lease_renewed: None,
         lease_warned: false,
+        published_retry_at: None,
     };
     loop {
         producer.tick().await;

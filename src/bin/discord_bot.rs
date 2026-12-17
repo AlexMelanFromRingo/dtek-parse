@@ -62,10 +62,18 @@ fn embed(title: &str, description: &str, color: u32) -> serenity::CreateEmbed {
 async fn group_embed(d: &Data, group: &str) -> serenity::CreateEmbed {
     let s = d.data.schedules().await;
     let title = groups::display_name(group, &s.group_names);
+    let stale = d.data.schedule_staleness(&DiscordMd).await;
     match s.schedules.get(group) {
         Some(data) => embed(
             &format!("⚡ {}", title),
-            &render::render_days(&DiscordMd, data, &kyiv_today(), &Default::default()),
+            &match stale {
+                Some(note) => format!(
+                    "{}\n\n{}",
+                    note,
+                    render::render_days(&DiscordMd, data, &kyiv_today(), &Default::default())
+                ),
+                None => render::render_days(&DiscordMd, data, &kyiv_today(), &Default::default()),
+            },
             EMBED_COLOR,
         )
         .footer(serenity::CreateEmbedFooter::new(format!(
@@ -90,6 +98,11 @@ async fn address_embed(
     let cek = d.data.cek_text().await;
     let mut text =
         render::render_house(&DiscordMd, key, info, &sh.update_timestamp, cek.as_deref());
+    if let Some(note) =
+        render::address_staleness_note(&DiscordMd, sh.fetched_at, chrono::Utc::now().timestamp())
+    {
+        text = format!("{}\n\n{}", note, text);
+    }
     let s = d.data.schedules().await;
     for g in &info.groups {
         if let Some(data) = s.schedules.get(g) {
@@ -129,8 +142,7 @@ fn option_from_ctx(ctx: Context<'_>, name: &str) -> Option<String> {
 }
 
 fn resolve_city(cat: &StreetCatalog, input: &str) -> Option<usize> {
-    cat.city_index(input)
-        .or_else(|| cat.search_cities(input, 1).first().copied())
+    cat.city_index(input).or_else(|| cat.best_city(input))
 }
 
 fn resolve_street(cat: &StreetCatalog, ci: usize, input: &str) -> Option<usize> {
@@ -138,7 +150,7 @@ fn resolve_street(cat: &StreetCatalog, ci: usize, input: &str) -> Option<usize> 
         return Some(0);
     }
     cat.street_index(ci, input)
-        .or_else(|| cat.search_streets(ci, input, 1).first().copied())
+        .or_else(|| cat.best_street(ci, input))
 }
 
 fn street_name(cat: &StreetCatalog, ci: usize, si: usize) -> String {

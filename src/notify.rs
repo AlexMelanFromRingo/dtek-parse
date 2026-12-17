@@ -155,6 +155,9 @@ impl Notifier {
         }
         let mut last = self.last_version.lock().await;
         if *last == Some(current.version) {
+            // Nothing new, but the snapshot is still in sync: record that, so its age
+            // measures how long this bot was NOT watching, not how long DTEK was quiet.
+            self.subs.touch_schedule_snapshot().await?;
             return Ok(vec![]);
         }
 

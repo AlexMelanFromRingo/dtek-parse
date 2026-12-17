@@ -78,6 +78,7 @@ DISCORD_TOKEN=... ./dtek-discord-bot
 | `SCHEDULE_REFRESH_MINUTES` | повне оновлення сторінки | `CACHE_DURATION_MINUTES` або `30` |
 | `UPDATE_CHECK_MINUTES` | легка перевірка `checkDisconUpdate` | `5` |
 | `ADDRESS_REFRESH_MINUTES` | оновлення вулиць із підписками на адреси | `10` |
+| `DTEK_CURL` | шлях до curl-impersonate (`curl_chromeN`), якщо не в `./curl-impersonate/` | автопошук |
 | `STALE_GROUP_GRACE_MINUTES` | через скільки хвилин відсутності черги підписникам приходить повідомлення | `30` |
 
 Детальна документація: `docs/` (mdBook).
@@ -106,10 +107,15 @@ fn main() -> anyhow::Result<()> {
 
 ## Доступ до сайту
 
-Сайт захищений Incapsula. Звичайний `curl` (з власним User-Agent) проходить, а клієнти,
-що видають себе за браузер без відповідного TLS-відбитка, блокуються. Тому всі запити йдуть
-через `curl` зі спільним cookie-jar і CSRF-токеном сторінки. `curl-impersonate` використовується,
-якщо встановлений; `--features browser` додає headless Chrome як останній варіант.
+Сайт захищений Imperva (Incapsula). З грудня 2026 він розрізняє клієнтів за TLS/HTTP2-відбитком:
+звичайний `curl` отримує `403`, клієнт із відбитком Chrome проходить. Тому потрібен
+[curl-impersonate](https://github.com/lexiforest/curl-impersonate): розпакуйте реліз
+`curl-impersonate-*-x86_64-linux-gnu.tar.gz` у каталог `curl-impersonate/` поруч із бінарником бота
+(або вкажіть шлях у `DTEK_CURL`). Бот сам вибирає найновішу обгортку `curl_chromeN`;
+`./dtek-cli test-bypass` показує, який клієнт використовується, і пробує завантажити сторінку.
+
+Якщо сторінка не завантажилась, бот робить паузу 2 → 4 → 8 … до 60 хв і в цей час не надсилає
+на сайт жодного запиту; користувачі бачать збережені дані з позначкою, наскільки вони застарілі.
 
 ## Гілки / Branches
 

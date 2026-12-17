@@ -90,12 +90,16 @@ pub struct ClientStatus {
     pub groups: usize,
     pub catalog_size: usize,
     pub producer: ProducerStatus,
+    /// Unix time until which the site is paused after failed loads
+    pub site_retry_at: Option<i64>,
 }
 
 struct ClientState {
     schedules: Arc<StoredSchedules>,
     catalog: Option<Arc<StreetCatalog>>,
     cek_text: Option<String>,
+    /// `site_retry_at` published by the producer (0 = site available)
+    site_retry_at: i64,
 }
 
 /// Shared data client used by both bots.
@@ -125,6 +129,7 @@ impl DataClient {
                 schedules: Arc::new(StoredSchedules::default()),
                 catalog: None,
                 cek_text: None,
+                site_retry_at: 0,
             }),
             reload_lock: tokio::sync::Mutex::new(()),
         });
@@ -193,6 +198,12 @@ impl DataClient {
             None
         };
         let cek_text = self.store.meta("cek_text").await?;
+        let site_retry_at = self
+            .store
+            .meta("site_retry_at")
+            .await?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
 
         let mut st = self.state.write().await;
         if let Some(s) = new_schedules {
@@ -203,6 +214,7 @@ impl DataClient {
             st.catalog = Some(c);
         }
         st.cek_text = cek_text;
+        st.site_retry_at = site_retry_at;
         Ok(changed)
     }
 
@@ -231,6 +243,24 @@ impl DataClient {
 
     pub async fn cek_text(&self) -> Option<String> {
         self.state.read().await.cek_text.clone()
+    }
+
+    /// Unix time of the producer's next attempt while the DTEK site is paused
+    /// after failed loads; `None` when the site is available.
+    pub async fn site_retry_at(&self) -> Option<i64> {
+        let at = self.state.read().await.site_retry_at;
+        (at > Utc::now().timestamp()).then_some(at)
+    }
+
+    /// Warning to show next to schedules when they have not been refreshed for long.
+    pub async fn schedule_staleness<M: crate::render::Markup>(&self, m: &M) -> Option<String> {
+        let checked_at = self.state.read().await.schedules.checked_at;
+        crate::render::staleness_note(
+            m,
+            checked_at,
+            Utc::now().timestamp(),
+            self.site_retry_at().await,
+        )
     }
 
     /// Cached street data only (no network).
@@ -323,6 +353,7 @@ impl DataClient {
             groups: st.schedules.schedules.len(),
             catalog_size: st.catalog.as_ref().map(|c| c.cities.len()).unwrap_or(0),
             producer: self.store.producer_status().await.unwrap_or_default(),
+            site_retry_at: (st.site_retry_at > Utc::now().timestamp()).then_some(st.site_retry_at),
         }
     }
 }

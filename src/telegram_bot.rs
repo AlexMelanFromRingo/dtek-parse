@@ -392,7 +392,12 @@ async fn group_text(app: &App, group: &str) -> String {
     let title = groups::display_name(group, &s.group_names);
     match s.schedules.get(group) {
         Some(data) => {
-            render::render_group_schedule(&Html, data, &title, &s.fact_update, &kyiv_today())
+            let body =
+                render::render_group_schedule(&Html, data, &title, &s.fact_update, &kyiv_today());
+            match app.data.schedule_staleness(&Html).await {
+                Some(note) => format!("{}\n\n{}", note, body),
+                None => body,
+            }
         }
         None => format!(
             "⚠️ <b>{}</b>\n\nДля цієї черги немає даних у поточних графіках ДТЕК. Ймовірно, черги більше не існує — перевірте свою адресу через /address.",
@@ -512,6 +517,13 @@ async fn address_card(
     let cek = app.data.cek_text().await;
     let mut text =
         render::render_house(&Html, key, house, &street.update_timestamp, cek.as_deref());
+    let now = chrono::Utc::now().timestamp();
+    if let Some(note) = render::address_staleness_note(&Html, street.fetched_at, now) {
+        text = format!("{}\n\n{}", note, text);
+    }
+    if let Some(note) = app.data.schedule_staleness(&Html).await {
+        text.push_str(&format!("\n{}\n", note));
+    }
     let s = app.data.schedules().await;
     let today = kyiv_today();
     for g in &house.groups {
@@ -794,7 +806,7 @@ async fn one_shot_address(
         app.set_dialog(chat.0, Await::City).await;
         return send_html(bot, chat, "Введіть населений пункт:", Some(cancel_kb())).await;
     }
-    let Some(&ci) = cat.search_cities(parts[0], 1).first() else {
+    let Some(ci) = cat.best_city(parts[0]) else {
         let (t, kb, _, _) = city_choices(app, parts[0]).await.expect("catalog present");
         app.set_dialog(chat.0, Await::City).await;
         return send_html(bot, chat, &t, Some(kb)).await;
@@ -831,8 +843,8 @@ async fn one_shot_address(
         .await;
         return send_html(bot, chat, &street_prompt(&cat, ci), Some(cancel_kb())).await;
     } else {
-        match cat.search_streets(ci, &street_query, 1).first() {
-            Some(&si) => si,
+        match cat.best_street(ci, &street_query) {
+            Some(si) => si,
             None => {
                 let (t, kb, _) = street_choices(&cat, ci, &street_query).await;
                 app.set_dialog(
@@ -885,8 +897,10 @@ async fn handle_text(bot: Bot, msg: Message, app: AppRef) -> Result<()> {
                 .await?;
                 return Ok(());
             };
-            if found.len() == 1 {
-                let ci = found[0];
+            let pick = cat
+                .confident_city(&text)
+                .or_else(|| (found.len() == 1).then(|| found[0]));
+            if let Some(ci) = pick {
                 if cat.city_without_streets(ci) {
                     return present_street(&bot, &app, chat, user_id, &cat, ci, 0, None).await;
                 }
@@ -914,8 +928,11 @@ async fn handle_text(bot: Bot, msg: Message, app: AppRef) -> Result<()> {
                 .await;
             };
             let (t, kb, found) = street_choices(&cat, ci, &text).await;
-            if found.len() == 1 {
-                return present_street(&bot, &app, chat, user_id, &cat, ci, found[0], None).await;
+            let pick = cat
+                .confident_street(ci, &text)
+                .or_else(|| (found.len() == 1).then(|| found[0]));
+            if let Some(si) = pick {
+                return present_street(&bot, &app, chat, user_id, &cat, ci, si, None).await;
             }
             send_html(&bot, chat, &t, Some(kb)).await
         }
@@ -1001,8 +1018,10 @@ async fn handle_text(bot: Bot, msg: Message, app: AppRef) -> Result<()> {
             }
             app.set_dialog(chat.0, Await::City).await;
             match city_choices(&app, &text).await {
-                Some((_, _, found, cat)) if found.len() == 1 => {
-                    let ci = found[0];
+                Some((_, _, found, cat))
+                    if found.len() == 1 || cat.confident_city(&text).is_some() =>
+                {
+                    let ci = cat.confident_city(&text).unwrap_or(found[0]);
                     if cat.city_without_streets(ci) {
                         return present_street(&bot, &app, chat, user_id, &cat, ci, 0, None).await;
                     }
@@ -1151,6 +1170,13 @@ async fn status_text(app: &App) -> Result<String> {
         group_subs,
         addr_subs
     );
+    if let Some(at) = st.site_retry_at {
+        let at = chrono::DateTime::from_timestamp(at, 0).unwrap_or_default();
+        text.push_str(&format!(
+            "\n\n⏸ Сайт ДТЕК недоступний, запити призупинено до {}",
+            kyiv_format(at, "%H:%M")
+        ));
+    }
     if let Some((err, at)) = &st.producer.last_error
         && now - at < 3600
     {
@@ -1344,10 +1370,26 @@ async fn callback_handler(bot: Bot, q: CallbackQuery, app: AppRef) -> Result<()>
             }
         }
         "gr" => {
-            toast(&bot, &q, "🔄 Перевіряю оновлення…").await;
+            let paused = app.data.site_retry_at().await.is_some();
+            toast(
+                &bot,
+                &q,
+                if paused {
+                    "⚠️ Сайт ДТЕК зараз недоступний — показую збережені дані"
+                } else {
+                    "🔄 Перевіряю оновлення…"
+                },
+            )
+            .await;
             let before = app.data.schedules().await.checked_at;
             app.data.request_refresh().await?;
-            let deadline = Instant::now() + Duration::from_secs(20);
+            // While the site is paused the producer makes no request: don't make the user wait.
+            let wait = if paused {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(20)
+            };
+            let deadline = Instant::now() + wait;
             while Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let _ = app.data.reload().await;

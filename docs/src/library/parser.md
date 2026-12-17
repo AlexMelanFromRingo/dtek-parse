@@ -110,15 +110,26 @@ All houses of a street with their groups and emergency outage info (AJAX `getHom
 
 ## HTTP fetch strategy
 
-All requests go through the `curl` binary ([`DtekSession`]) sharing one cookie jar:
-Incapsula lets plain curl through but blocks clients that claim to be a browser
-without a matching TLS fingerprint.
+All requests go through a curl binary ([`DtekSession`]) sharing one cookie jar.
+Imperva classifies clients by TLS/HTTP2 fingerprint (since December 2026): plain curl
+gets `403`, a Chrome fingerprint passes. `detect_curl()` picks, in order:
 
-1. curl-impersonate if installed, otherwise standard curl.
-2. Warmup HEAD request for cookies (only when the jar is empty) → GET → the page must
-   be ≥ 10 KB and contain `DisconSchedule.fact`. Up to 8 attempts with back-off.
-3. AJAX calls send the page's CSRF token; a non-JSON answer re-establishes the session once.
-4. With the `browser` feature, headless Chrome is the last resort for the page load.
+1. `DTEK_CURL` (path to a curl-impersonate wrapper such as `curl_chrome154`);
+2. the newest `curl_chromeN` in `./curl-impersonate/` (next to the executable or in the
+   working directory), `/usr/local/bin`, `/usr/bin`, `/opt/curl-impersonate`;
+3. plain `curl` (logged as a warning — currently blocked).
+
+Page load: warmup request when the cookie jar is empty (Imperva answers with a small
+challenge and sets `incap_ses`), then GET; the page must be ≥ 10 KB and contain
+`DisconSchedule.fact`. Up to 4 attempts. AJAX calls send the page's CSRF token; a
+non-JSON answer re-establishes the session once.
+
+**Backoff.** A failed page load pauses the session for 2, 4, 8, … minutes (max 60).
+During the pause every call returns [`SiteUnavailable`] without any network request;
+the producer publishes the pause end as `store_meta.site_retry_at`, and bots show a
+staleness warning instead of waiting.
+
+With the `browser` feature, headless Chrome is an extra fallback for the page load.
 
 ## Usage in async code
 

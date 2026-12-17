@@ -332,6 +332,15 @@ impl SubscriptionDb {
         Ok((map, newest))
     }
 
+    /// Mark the snapshot as confirmed in sync with the store right now.
+    pub async fn touch_schedule_snapshot(&self) -> Result<()> {
+        sqlx::query("UPDATE schedule_snapshots SET saved_at = ?")
+            .bind(now())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Replace the snapshot with the current schedules.
     pub async fn save_schedule_snapshot(
         &self,
@@ -517,6 +526,32 @@ mod tests {
             db.address_snapshot(&key).await.unwrap().is_none(),
             "no stale snapshot for a later re-subscription"
         );
+    }
+
+    #[tokio::test]
+    async fn touching_refreshes_snapshot_age() {
+        let db = db().await;
+        let day = crate::model::DaySchedule::from_fact(1795989600, &serde_json::json!({"1": "no"}));
+        let data = ScheduleData {
+            address: None,
+            group: "GPV1.1".into(),
+            group_name: "Черга 1.1".into(),
+            update_time: String::new(),
+            fetched_at: Utc::now(),
+            schedules: HashMap::from([(day.date.clone(), day)]),
+        };
+        db.save_schedule_snapshot(&HashMap::from([("GPV1.1".to_string(), data)]))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE schedule_snapshots SET saved_at = 1")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(db.load_schedule_snapshot().await.unwrap().1, 1);
+        db.touch_schedule_snapshot().await.unwrap();
+        let (map, saved_at) = db.load_schedule_snapshot().await.unwrap();
+        assert_eq!(map.len(), 1);
+        assert!(Utc::now().timestamp() - saved_at < 5);
     }
 
     #[tokio::test]

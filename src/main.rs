@@ -70,22 +70,16 @@ enum Commands {
 
 fn test_bypass_methods() -> Result<()> {
     println!("Діагностика доступу до сайту ДТЕК\n");
-    match std::process::Command::new("curl").arg("--version").output() {
-        Ok(output) => {
-            let version = String::from_utf8_lossy(&output.stdout);
-            println!("curl: ✅ {}", version.lines().next().unwrap_or("?"));
+    let curl = dtek_parse::site::detect_curl();
+    println!(
+        "Клієнт: {}{}",
+        curl.description,
+        if curl.impersonate {
+            ""
+        } else {
+            " ⚠️ звичайний curl зараз блокується сайтом; встановіть curl-impersonate або вкажіть DTEK_CURL"
         }
-        Err(_) => println!("curl: ❌ не встановлено (обов'язковий)"),
-    }
-    for p in [
-        "/usr/local/bin/curl_chrome116",
-        "/usr/local/bin/curl_chrome120",
-        "/usr/bin/curl-impersonate-chrome",
-    ] {
-        if std::path::Path::new(p).exists() {
-            println!("curl-impersonate: ✅ {}", p);
-        }
-    }
+    );
     #[cfg(feature = "browser")]
     println!("headless_chrome fallback: увімкнено");
     #[cfg(not(feature = "browser"))]
@@ -111,7 +105,7 @@ fn test_bypass_methods() -> Result<()> {
 
 fn resolve_city(cat: &StreetCatalog, query: &str) -> Result<usize> {
     cat.city_index(query)
-        .or_else(|| cat.search_cities(query, 1).first().copied())
+        .or_else(|| cat.best_city(query))
         .ok_or_else(|| anyhow!("Населений пункт '{}' не знайдено", query))
 }
 
@@ -175,7 +169,7 @@ fn main() -> Result<()> {
             } else {
                 let si = cat
                     .street_index(ci, &street)
-                    .or_else(|| cat.search_streets(ci, &street, 1).first().copied())
+                    .or_else(|| cat.best_street(ci, &street))
                     .ok_or_else(|| {
                         anyhow!("Вулицю '{}' не знайдено в {}", street, cat.cities[ci])
                     })?;
