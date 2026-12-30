@@ -108,6 +108,8 @@ struct Producer {
     lease_warned: bool,
     /// Last value written to `site_retry_at` (avoids a write every tick)
     published_retry_at: Option<i64>,
+    /// Last value written to `site_route`
+    published_route: Option<String>,
 }
 
 impl Producer {
@@ -354,12 +356,22 @@ impl Producer {
     /// Publish until when the site is paused (`site_retry_at`, 0 = available),
     /// so bots can tell users that data is stale instead of waiting for it.
     async fn publish_site_state(&mut self) {
-        let until = self
-            .session
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .unavailable_until()
-            .unwrap_or(0);
+        let (until, route) = {
+            let session = self.session.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                session.unavailable_until().unwrap_or(0),
+                session.route_summary(),
+            )
+        };
+        if self.published_route.as_deref() != Some(route.as_str()) {
+            match self.store.set_meta("site_route", &route).await {
+                Ok(()) => {
+                    info!("Route to the DTEK site: {}", route);
+                    self.published_route = Some(route);
+                }
+                Err(e) => warn!("Failed to publish route: {}", e),
+            }
+        }
         // Ignore sub-minute jitter of the computed deadline
         if self
             .published_retry_at
@@ -406,6 +418,7 @@ pub async fn run_producer(store: Store, cfg: ProducerConfig, wake: Arc<Notify>) 
         lease_renewed: None,
         lease_warned: false,
         published_retry_at: None,
+        published_route: None,
     };
     loop {
         producer.tick().await;

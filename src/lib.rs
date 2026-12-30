@@ -7,6 +7,7 @@
 //! - [`address`] — per-house outage info, street catalog and fuzzy search.
 //! - [`store`] — shared SQLite store written by the producer, read by bots.
 //! - [`producer`] — the single component that polls DTEK.
+//! - [`proxy_pool`] — self-refreshing pool of free Ukrainian proxies.
 //! - [`client`] — data access for bots (`direct` / `db` source modes).
 //! - [`subs`], [`notify`], [`render`] — subscriptions, notifications, formatting.
 //!
@@ -28,6 +29,7 @@ pub mod groups;
 pub mod model;
 pub mod notify;
 pub mod producer;
+pub mod proxy_pool;
 pub mod render;
 pub mod site;
 pub mod store;

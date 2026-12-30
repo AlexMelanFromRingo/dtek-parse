@@ -130,6 +130,13 @@ passed to curl's `--proxy`, and `direct`. A dead proxy (curl exit 5/7/97) is ski
 at once; the route that loads the page is kept for the session's AJAX calls, and
 switching routes starts a new cookie jar (Imperva cookies are tied to the IP).
 
+**Free proxy pool.** The `pool` route ([`crate::proxy_pool`]) expands to the best
+proxies of a self-refreshing pool: every 3 h, or when fewer than 4 healthy proxies are
+left, it downloads public lists of Ukrainian proxies, probes every candidate with a tiny
+request to Cloudflare's `/cdn-cgi/trace` (alive? exit country?) — the DTEK site is never
+used for probing — and keeps the 40 fastest. Proxies are ranked by real results on the
+DTEK site; two failures in a row drop one. Up to 6 pool proxies are tried per page load.
+
 **Backoff.** A failed page load pauses the session for 2, 4, 8, … minutes (max 60).
 During the pause every call returns [`SiteUnavailable`] without any network request;
 the producer publishes the pause end as `store_meta.site_retry_at`, and bots show a

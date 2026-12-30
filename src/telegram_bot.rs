@@ -1159,13 +1159,14 @@ async fn status_text(app: &App) -> Result<String> {
         _ => "немає даних".to_string(),
     };
     let mut text = format!(
-        "📊 <b>Стан бота</b>\n\n<b>Дані ДТЕК</b>\n• Джерело: {}\n• Графік ДТЕК від: {}\n• Остання перевірка: {}\n• Черг у графіку: {}\n• Населених пунктів у довіднику: {}\n• Опитувач сайту: {}\n\n<b>Підписки</b>\n• Користувачів: {}\n• На черги: {}\n• На адреси: {}",
+        "📊 <b>Стан бота</b>\n\n<b>Дані ДТЕК</b>\n• Джерело: {}\n• Графік ДТЕК від: {}\n• Остання перевірка: {}\n• Черг у графіку: {}\n• Населених пунктів у довіднику: {}\n• Опитувач сайту: {}\n• Маршрут до сайту: {}\n\n<b>Підписки</b>\n• Користувачів: {}\n• На черги: {}\n• На адреси: {}",
         Html.esc(st.mode.describe()),
         Html.esc(&st.fact_update),
         Html.esc(&checked),
         st.groups,
         st.catalog_size,
         Html.esc(&producer),
+        Html.esc(st.site_route.as_deref().unwrap_or("—")),
         users,
         group_subs,
         addr_subs

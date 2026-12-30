@@ -92,6 +92,8 @@ pub struct ClientStatus {
     pub producer: ProducerStatus,
     /// Unix time until which the site is paused after failed loads
     pub site_retry_at: Option<i64>,
+    /// Route to the site the producer uses ("проксі … · пул: 12 живих з 40")
+    pub site_route: Option<String>,
 }
 
 struct ClientState {
@@ -354,6 +356,7 @@ impl DataClient {
             catalog_size: st.catalog.as_ref().map(|c| c.cities.len()).unwrap_or(0),
             producer: self.store.producer_status().await.unwrap_or_default(),
             site_retry_at: (st.site_retry_at > Utc::now().timestamp()).then_some(st.site_retry_at),
+            site_route: self.store.meta("site_route").await.ok().flatten(),
         }
     }
 }
