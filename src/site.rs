@@ -6,6 +6,11 @@
 //! then the real page). All requests therefore go through curl-impersonate when it is
 //! available (see [`detect_curl`]), sharing one cookie jar per [`DtekSession`].
 //!
+//! Since late December 2026 the shutdown sites (and ua.energy) also refuse foreign /
+//! datacenter IPs. Requests can therefore go through a proxy with a Ukrainian IP:
+//! `DTEK_PROXY` lists routes tried in order (see [`Route`]); the first route that
+//! loads the page is kept for the session's AJAX calls.
+//!
 //! When the page cannot be loaded the session backs off exponentially (see
 //! [`Backoff`]): until the pause ends every call fails fast with [`SiteUnavailable`]
 //! without touching the network, so a blocked or down site is not hammered.
@@ -264,6 +269,67 @@ pub fn detect_curl() -> CurlBinary {
         .clone()
 }
 
+/// Network route for requests to the site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// No proxy (curl defaults)
+    Direct,
+    /// Proxy URL as curl understands it: `socks5h://host:port`, `http://user:pass@host:port`, …
+    Proxy(String),
+}
+
+impl Route {
+    /// Routes from `DTEK_PROXY`: proxy URLs separated by commas or whitespace, tried in
+    /// order; `direct` (or `none`) is the route without a proxy. Unset = direct only.
+    pub fn parse_list(spec: &str) -> Vec<Route> {
+        let routes: Vec<Route> = spec
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| match s.to_ascii_lowercase().as_str() {
+                "direct" | "none" | "-" => Route::Direct,
+                _ => Route::Proxy(s.to_string()),
+            })
+            .collect();
+        if routes.is_empty() {
+            vec![Route::Direct]
+        } else {
+            routes
+        }
+    }
+
+    /// Routes configured in the environment.
+    pub fn from_env() -> Vec<Route> {
+        Self::parse_list(&std::env::var("DTEK_PROXY").unwrap_or_default())
+    }
+
+    /// Display form with credentials masked: `http://***@host:port`.
+    pub fn display(&self) -> String {
+        match self {
+            Route::Direct => "напряму".to_string(),
+            Route::Proxy(url) => match (url.find("://"), url.rfind('@')) {
+                (Some(scheme_end), Some(at)) if at > scheme_end => {
+                    format!("проксі {}***{}", &url[..scheme_end + 3], &url[at..])
+                }
+                _ => format!("проксі {}", url),
+            },
+        }
+    }
+
+    /// Extra curl arguments for this route.
+    fn curl_args(&self) -> Vec<String> {
+        match self {
+            Route::Direct => vec![],
+            Route::Proxy(url) => vec![
+                "--proxy".into(),
+                url.clone(),
+                "--connect-timeout".into(),
+                "15".into(),
+            ],
+        }
+    }
+}
+
 /// Exponential pause after failed page loads: 2, 4, 8, … minutes, capped.
 #[derive(Debug, Clone, Default)]
 pub struct Backoff {
@@ -343,6 +409,9 @@ pub struct DtekSession {
     established_at: Option<Instant>,
     curl: CurlBinary,
     backoff: Backoff,
+    /// Routes tried in order; `route` is the one in use
+    routes: Vec<Route>,
+    route: usize,
 }
 
 impl Default for DtekSession {
@@ -369,7 +438,23 @@ impl DtekSession {
             established_at: None,
             curl: detect_curl(),
             backoff: Backoff::default(),
+            routes: Route::from_env(),
+            route: 0,
         }
+    }
+
+    /// Session that uses exactly these routes (diagnostics, tests).
+    pub fn with_routes(routes: Vec<Route>) -> Self {
+        let mut s = Self::new();
+        if !routes.is_empty() {
+            s.routes = routes;
+        }
+        s
+    }
+
+    /// The route currently in use.
+    pub fn route(&self) -> &Route {
+        &self.routes[self.route]
     }
 
     /// The curl binary this session uses.
@@ -402,11 +487,37 @@ impl DtekSession {
         self.established_at = None;
     }
 
+    /// Try every route, starting with the current one; keep the one that works.
     fn fetch_html_curl(&mut self) -> Result<String> {
-        let url = format!("{}{}", BASE_URL, SHUTDOWNS_PATH);
-        info!("Fetching DTEK page via {}", self.curl.description);
+        let n = self.routes.len();
+        // The challenge flow needs two requests, so give each route at least two.
+        let attempts = (MAX_PAGE_ATTEMPTS / n).max(2);
+        let mut errors = Vec::new();
+        for k in 0..n {
+            let idx = (self.route + k) % n;
+            if idx != self.route {
+                // Imperva cookies belong to the IP they were issued to
+                self.reset_cookies();
+                self.route = idx;
+            }
+            match self.fetch_html_route(attempts) {
+                Ok(html) => return Ok(html),
+                Err(e) => errors.push(format!("{}: {}", self.route().display(), e)),
+            }
+        }
+        Err(anyhow!("{}", errors.join("; ")))
+    }
 
-        for attempt in 0..MAX_PAGE_ATTEMPTS {
+    fn fetch_html_route(&mut self, attempts: usize) -> Result<String> {
+        let url = format!("{}{}", BASE_URL, SHUTDOWNS_PATH);
+        let route_args = self.route().curl_args();
+        info!(
+            "Fetching DTEK page via {}, {}",
+            self.curl.description,
+            self.route().display()
+        );
+
+        for attempt in 0..attempts {
             if attempt > 0 {
                 let delay = (attempt as u64 * 2).min(10) + (std::process::id() % 3) as u64;
                 debug!(
@@ -421,6 +532,7 @@ impl DtekSession {
                 // Warmup request to obtain Incapsula cookies
                 let _ = Command::new(&self.curl.path)
                     .args(["-s", "-I", "-L", "--max-time", CURL_TIMEOUT_SECS])
+                    .args(&route_args)
                     .arg(&url)
                     .args(["-c", self.jar()])
                     .output();
@@ -429,6 +541,7 @@ impl DtekSession {
 
             let output = Command::new(&self.curl.path)
                 .args(["-s", "-L", "--compressed", "--max-time", CURL_TIMEOUT_SECS])
+                .args(&route_args)
                 .arg(&url)
                 .args(["-b", self.jar(), "-c", self.jar()])
                 .args(["-H", "Accept-Language: uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7"])
@@ -436,25 +549,36 @@ impl DtekSession {
                 .context("Failed to execute curl (is curl installed?)")?;
 
             if !output.status.success() {
+                let code = output.status.code().unwrap_or(-1);
                 warn!(
-                    "curl error (attempt {}): {}",
+                    "curl error {} (attempt {}): {}",
+                    code,
                     attempt + 1,
                     String::from_utf8_lossy(&output.stderr).trim()
                 );
                 self.reset_cookies();
+                // 5/7/97: proxy unresolvable / refused / handshake failed — no point retrying
+                if matches!(code, 5 | 7 | 97) && matches!(self.route(), Route::Proxy(_)) {
+                    bail!("проксі недоступний (curl {})", code);
+                }
                 continue;
             }
 
             let html = String::from_utf8_lossy(&output.stdout).to_string();
             if html.len() >= MIN_VALID_SIZE && html.contains("DisconSchedule.fact") {
-                info!("DTEK page fetched: {} bytes", html.len());
+                info!(
+                    "DTEK page fetched: {} bytes ({})",
+                    html.len(),
+                    self.route().display()
+                );
                 return Ok(html);
             }
 
             warn!(
-                "DTEK page attempt {}/{}: {} bytes (blocked?)",
+                "DTEK page attempt {}/{} ({}): {} bytes (blocked?)",
                 attempt + 1,
-                MAX_PAGE_ATTEMPTS,
+                attempts,
+                self.route().display(),
                 html.len()
             );
             if attempt % 2 == 1 {
@@ -464,7 +588,7 @@ impl DtekSession {
 
         Err(anyhow!(
             "Failed to fetch DTEK page after {} attempts (Incapsula blocking?)",
-            MAX_PAGE_ATTEMPTS
+            attempts
         ))
     }
 
@@ -554,6 +678,7 @@ impl DtekSession {
         };
 
         let mut cmd = Command::new(&self.curl.path);
+        cmd.args(self.route().curl_args());
         cmd.args([
             "-s",
             "--compressed",
@@ -861,6 +986,53 @@ DisconSchedule.fact = {"data":{"1795989600":{"GPV1.1":{"1":"yes","2":"no","3":"f
         assert_eq!(found.file_name().unwrap(), "curl_chrome154");
         assert!(find_impersonate_in(&[PathBuf::from("/nonexistent")]).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_routes() {
+        assert_eq!(Route::parse_list(""), vec![Route::Direct]);
+        assert_eq!(
+            Route::parse_list(" socks5h://127.0.0.1:1080 , direct"),
+            vec![
+                Route::Proxy("socks5h://127.0.0.1:1080".into()),
+                Route::Direct
+            ]
+        );
+        assert_eq!(Route::parse_list("http://u:p@1.2.3.4:8080").len(), 1);
+        assert_eq!(
+            Route::Proxy("http://user:secret@1.2.3.4:8080".into()).display(),
+            "проксі http://***@1.2.3.4:8080"
+        );
+        assert_eq!(
+            Route::Proxy("socks5h://127.0.0.1:1080".into()).display(),
+            "проксі socks5h://127.0.0.1:1080"
+        );
+        assert_eq!(Route::Direct.curl_args(), Vec::<String>::new());
+        assert_eq!(
+            Route::Proxy("socks5h://h:1".into()).curl_args()[..2],
+            ["--proxy", "socks5h://h:1"]
+        );
+    }
+
+    #[test]
+    fn dead_proxy_falls_through_to_next_route() {
+        // Nothing listens on port 1 of localhost: curl fails fast with code 7.
+        let mut s = DtekSession::with_routes(vec![
+            Route::Proxy("socks5h://127.0.0.1:1".into()),
+            Route::Proxy("http://127.0.0.1:1".into()),
+        ]);
+        let started = Instant::now();
+        let err = s.fetch_html_curl().unwrap_err().to_string();
+        assert!(err.contains("проксі недоступний"), "{err}");
+        assert!(
+            err.contains("socks5h://127.0.0.1:1") && err.contains("http://127.0.0.1:1"),
+            "{err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "no slow retries on a dead proxy"
+        );
+        assert_eq!(s.route, 1);
     }
 
     #[test]

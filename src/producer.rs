@@ -381,11 +381,16 @@ impl Producer {
 /// Run the producer forever. `wake` lets in-process bots skip the poll delay.
 pub async fn run_producer(store: Store, cfg: ProducerConfig, wake: Arc<Notify>) {
     info!(
-        "Producer started (full refresh {}m, update check {}m, address refresh {}m) via {}",
+        "Producer started (full refresh {}m, update check {}m, address refresh {}m) via {}, routes: {}",
         cfg.full_refresh.as_secs() / 60,
         cfg.update_check.as_secs() / 60,
         cfg.street_refresh.as_secs() / 60,
-        crate::site::detect_curl().description
+        crate::site::detect_curl().description,
+        crate::site::Route::from_env()
+            .iter()
+            .map(|r| r.display())
+            .collect::<Vec<_>>()
+            .join(" → ")
     );
     let poll = cfg.poll_interval;
     let mut producer = Producer {

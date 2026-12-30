@@ -17,6 +17,7 @@ directory (or a parent directory) is loaded automatically.
 | `SCHEDULE_REFRESH_MINUTES` | `CACHE_DURATION_MINUTES` or `30` | Full page reload (schedules, street catalog, session) |
 | `UPDATE_CHECK_MINUTES` | `5` | Cheap `checkDisconUpdate` poll between full reloads |
 | `ADDRESS_REFRESH_MINUTES` | `10` | Refresh of streets with address subscriptions |
+| `DTEK_PROXY` | `direct` | Routes to the DTEK site, tried in order: proxy URLs (`socks5h://127.0.0.1:1080`, `http://user:pass@host:port`) and/or `direct`. Needed on servers outside Ukraine: since late Dec 2026 the site refuses foreign / datacenter IPs |
 | `DTEK_CURL` | auto-detected | curl-impersonate wrapper (e.g. `./curl-impersonate/curl_chrome154`); plain curl is blocked by the site |
 
 ## Telegram bot

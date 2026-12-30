@@ -124,6 +124,12 @@ challenge and sets `incap_ses`), then GET; the page must be ≥ 10 KB and contai
 `DisconSchedule.fact`. Up to 4 attempts. AJAX calls send the page's CSRF token; a
 non-JSON answer re-establishes the session once.
 
+**Routes.** Since late December 2026 the shutdown sites also refuse foreign /
+datacenter IPs. `DTEK_PROXY` lists routes ([`Route`]) tried in order — proxy URLs
+passed to curl's `--proxy`, and `direct`. A dead proxy (curl exit 5/7/97) is skipped
+at once; the route that loads the page is kept for the session's AJAX calls, and
+switching routes starts a new cookie jar (Imperva cookies are tied to the IP).
+
 **Backoff.** A failed page load pauses the session for 2, 4, 8, … minutes (max 60).
 During the pause every call returns [`SiteUnavailable`] without any network request;
 the producer publishes the pause end as `store_meta.site_retry_at`, and bots show a

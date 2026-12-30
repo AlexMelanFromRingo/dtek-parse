@@ -85,20 +85,31 @@ fn test_bypass_methods() -> Result<()> {
     #[cfg(not(feature = "browser"))]
     println!("headless_chrome fallback: вимкнено (cargo build --features browser)");
 
-    println!("\nПробне завантаження сторінки…");
-    let mut session = DtekSession::new();
-    match session.load_page() {
-        Ok(page) => println!(
-            "✅ OK: {} черг, {} населених пунктів, CSRF: {}",
-            page.snapshot.schedules.len(),
-            page.streets.len(),
-            if page.csrf_token.is_some() {
-                "є"
-            } else {
-                "немає"
-            }
-        ),
-        Err(e) => println!("❌ {}", e),
+    let routes = dtek_parse::site::Route::from_env();
+    println!(
+        "Маршрути (DTEK_PROXY): {}",
+        routes
+            .iter()
+            .map(|r| r.display())
+            .collect::<Vec<_>>()
+            .join(" → ")
+    );
+    for route in routes {
+        println!("\nПробне завантаження сторінки ({})…", route.display());
+        let mut session = DtekSession::with_routes(vec![route]);
+        match session.load_page() {
+            Ok(page) => println!(
+                "✅ OK: {} черг, {} населених пунктів, CSRF: {}",
+                page.snapshot.schedules.len(),
+                page.streets.len(),
+                if page.csrf_token.is_some() {
+                    "є"
+                } else {
+                    "немає"
+                }
+            ),
+            Err(e) => println!("❌ {}", e),
+        }
     }
     Ok(())
 }
